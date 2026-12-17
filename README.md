@@ -46,7 +46,7 @@ npm run compile:contracts
 npm run example:e2e
 ```
 
-You will see the contracts deployed on an in-process EVM, a paid MCP server start, an agent open a channel with a session key, pay four calls off-chain, and finally everything collected in a single transaction.
+You will see the contracts deployed on an in-process EVM, a paid MCP server start, an agent open a channel with a session key, pay five calls off-chain (the last one after a restart), and finally everything collected in a single transaction.
 
 ## Tests
 

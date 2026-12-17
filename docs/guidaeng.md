@@ -206,7 +206,7 @@ an old 700 voucher → rejected (700 ≤ 1000)
 a new 1200 voucher → pays 200
 ```
 
-Why the floor includes `refunded`: if it only counted `claimed`, a voucher signed before the withdrawal and never settled could be settled afterwards, **with the money of the new deposit**. With refunds included in the floor, a withdrawal "closes the books": every voucher that could be settled before it becomes worthless. (The exception is a voucher signed for more than everything deposited until then: it was not settleable, and becomes so if later deposits cover it. The client's counter takes it into account.) The client takes this into account by reading `cumulativeFloor` (via `ChannelManager.syncCumulative`) and signing from there upwards.
+Why the floor includes `refunded`: if it only counted `claimed`, a voucher signed before the withdrawal and never settled could be settled afterwards, **with the money of the new deposit**. With refunds included in the floor, a withdrawal "closes the books": every voucher that could be settled before it becomes worthless. (The exception is a voucher signed for more than everything deposited until then: it was not settleable, and becomes so if later deposits cover it. The client's counter takes it into account.) The client starts from the floor too: it reads it with `ChannelManager.syncCumulative` and signs from there upwards.
 
 ### 4.3 Opening and topping up
 
@@ -223,7 +223,7 @@ The duration must be between `MIN_CHANNEL_DURATION` (1 hour) and `MAX_CHANNEL_DU
 
 - `settle(voucher, signature, signer)`: the provider collects a voucher. `signer = address(0)` means "signed by the payer".
 - `settleBatch(vouchers[], signatures[], signers[])`: N channels in one transaction. It is **all or nothing**: a single invalid voucher makes the whole batch fail (the settler handles this case, §8).
-- `settleAndClose(...)`: cooperative close. The provider collects the latest voucher and immediately returns the rest to the payer.
+- `settleAndClose(...)`: cooperative close. The provider collects the latest voucher and immediately returns the rest to the payer. It needs a voucher not settled yet: if everything already is, the payer uses `requestClose`.
 
 Only the channel's provider can settle (`_providerChannel` checks `msg.sender`).
 
@@ -303,7 +303,7 @@ Folder: `packages/core/src/`.
 | `macaroon.ts` | Minting, attenuation, encoding, signature and caveat verification |
 | `header.ts` | Building and parsing the `WWW-Authenticate` and `Authorization` headers, proof validation |
 | `abi.ts` | Minimal ABI of `L402Escrow` and ERC-20 |
-| `networks.ts` | Wrapped BTC addresses per chain |
+| `networks.ts` | Supported chains (Base, Arbitrum, Optimism and their Sepolia testnets), `getChain`, wrapped BTC addresses |
 | `units.ts` | `parseUnits` / `formatUnits` without floats |
 
 ### 5.1 Macaroons in practice
@@ -322,11 +322,13 @@ const narrow = attenuate(m, [caveat(CaveatKeys.tool, "=", "search_web")]);
 verifyMacaroon(rootKey, narrow, { expires_at: now, tool: "search_web" }); // { ok: true }
 ```
 
+`rootKey` can be a `Buffer` or a hex string without `0x`; any other string is an error.
+
 Caveat evaluation rules (`compare` in `macaroon.ts`):
 
 - if both values are integers, the comparison is numeric with `bigint` (no lexicographic mistakes on large numbers);
 - otherwise `=` and `!=` compare strings case-insensitively, while `<`, `>` etc. **fail**;
-- `in` checks membership in a comma-separated list;
+- `in` checks membership in a comma-separated list, case-sensitively;
 - **fail-closed**: if the caveat uses a key the context does not contain, verification fails.
 
 The caveat format is **canonical**: `key operator value` with exactly one space before and after the operator. The key cannot contain whitespace; the value is everything that follows, character for character. This way a caveat added with `attenuate` survives encoding and decoding unchanged, and the signature stays valid.
@@ -347,7 +349,9 @@ Credentials:
 Authorization: L402 <macaroon_b64url>:<proof_b64url>
 ```
 
-`decodeProof` validates **every field** of the proof (format of `channelId`, amount as a decimal string, `nonce` and `validUntil` as non-negative integers, hexadecimal signature, `signer` as an address). Malformed input produces a `MacaroonError` with code `malformed_credentials`, which the server turns into a clean 401 response.
+`decodeProof` validates **every field** of the proof (format of `channelId`, amount as a decimal string that fits in a uint256, `nonce` and `validUntil` as non-negative integers, hexadecimal signature, `signer` as an address). Malformed input produces a `MacaroonError` with code `malformed_credentials`, which the server turns into a clean 401 response.
+
+`parseChallengeHeader` finds the L402 challenge even if the header contains others (`Bearer realm="api", L402 macaroon=…`), as can happen behind a proxy.
 
 ### 5.3 Units
 
@@ -404,10 +408,11 @@ Optional parameters and defaults:
 
 With that amount the client only has to sign, without any RPC call.
 
-Two important details:
+Three important details:
 
 - the challenge **never reads the chain**. Anyone can request one with any `X-L402-Payer`: if every request triggered an RPC read, the server would become a traffic amplifier towards the node. The "on-chain floor" used here is only the one already in the cache; if it is too low, the following verification reads the chain and the challenge it sends back is exact;
-- if the store already has an accepted voucher for that channel, the payment request includes it in the `lastVoucher` field: it lets a client that lost its state (for example after a restart) re-synchronize (§7.2).
+- if the store already has an accepted voucher for that channel, the payment request includes it in the `lastVoucher` field: it lets a client that lost its state (for example after a restart) re-synchronize (§7.2);
+- the resource description is cut to 200 characters: the challenge travels in a header, and clients refuse headers that are too large.
 
 ### 6.3 Authorization, step by step
 
@@ -462,8 +467,8 @@ The `VoucherStore` interface:
 | `get(channelId)` | Latest accepted voucher |
 | `advance(voucher, minCumulative, minIncrement)` | Accepts the voucher **only if** it is ≥ `minCumulative` and exceeds the current one by at least `minIncrement` (the price of the call). **Atomic per channel** |
 | `listPending(limit)` | Vouchers with an amount not yet settled (for the settler) |
-| `markSettled(channelId, amount)` | Records an on-chain settlement |
-| `getSettled(channelId)` | How much has already been settled |
+| `markSettled(channelId, amount)` | Records that nothing is left to settle up to that amount (settled, voided by a refund or expired) |
+| `getSettled(channelId)` | The latest amount passed to `markSettled` |
 | `revoke` / `isRevoked` | Macaroon revocation |
 
 Why `advance` must be atomic: without it, a client could send 10 parallel requests with the same voucher; all of them would read the same "latest voucher" and pass, and the client would pay for a single call. The price is part of the atomic check for the same reason: checking only that amounts grow lets 10 parallel vouchers, each 1 satoshi above the previous one, through for the price of one. **If you write your own store, honour `minIncrement`.**
@@ -512,6 +517,8 @@ The middleware looks **inside** the JSON-RPC message:
 If you mount `mcpL402Middleware` in your own app, check the session before it, as `createMcpL402App` does.
 
 Session handling: a new session is created only by an `initialize` request; an unknown `mcp-session-id` gets 404 (as the MCP specification requires) instead of creating a new transport. Requests whose `Content-Type` is not `application/json` are rejected with 415 before reaching the payment middleware, which could not read their content otherwise.
+
+Unexpected errors (RPC node or Redis unreachable) become a JSON-RPC `-32603 Internal error` with status 500: the details only go to the server's log. If you mount the middlewares in your own Express app, the error reaches your error handler through `next(error)`.
 
 ---
 
@@ -565,7 +572,9 @@ The **liability model**: the provider can always settle the highest voucher ever
 
 `topUp(provider, amount)` tops up the channel, running an `approve` first if the allowance is not enough (as `open` does).
 
-**Resuming after a restart** — `adoptServerState(provider, lastVoucher)`. After a restart the local counter starts again from the on-chain floor, but the server may hold vouchers that were accepted and not yet settled. Without re-alignment the server would ask for an amount much higher than the price and the client would refuse every payment until the next settlement. So the client "adopts" the payment request's `lastVoucher`, but **only if it is settleable on-chain anyway**: right channel, not expired, valid signature, signed by the payer, by the current session key, or by a key the payer delegated on-chain with a sufficient cap. Such a voucher is already a debt of the payer: acknowledging it costs nothing, and a dishonest server cannot make one up.
+**Resuming after a restart** — `adoptServerState(provider, lastVoucher)`. After a restart the local counter starts again from zero, but the server counts from the vouchers it already accepted. Without re-alignment the server would ask for an amount much higher than the price and the client would refuse every payment. So the client "adopts" the payment request's `lastVoucher`, but **only if it is settleable on-chain anyway**: right channel, not expired, valid signature, signed by the payer, by the current session key, or by a key the payer delegated on-chain with a sufficient cap. Such a voucher is already a debt of the payer: acknowledging it costs nothing, and a dishonest server cannot make one up.
+
+If `lastVoucher` is not enough (it has expired, or there was a refund in the meantime) the client reads the on-chain floor. If that does not explain the requested amount either, it refuses: accepting would mean signing a new debt. Whoever knows it is owed can acknowledge it with `channels.setCumulative(provider, amount)`.
 
 ### 7.3 `createL402Fetch` (`fetch.ts`)
 
@@ -591,14 +600,14 @@ request ──► do I already have macaroon and price for this resource?
           "needs funds" error and autoTopUp enabled? → top up the channel
           error a signature cannot fix? → return the response, without signing
                ▼
-          is there a verifiable lastVoucher? → re-align the counter
+          does the server count from higher up? → re-align the counter (lastVoucher, then chain)
                ▼
           sign the amount the server asks for (per-call and budget checks on the real increment)
                ▼
           resend (up to 3 attempts) ──► 200: cache macaroon and price
 ```
 
-After a top-up the server may not see the deposit yet (RPC node lagging, cached state). If it still answers "needs funds" while the channel, on-chain, covers the voucher, the client waits and sends **the same voucher** again (up to 5 times, about 15 seconds overall): no new signature and no second deposit.
+`autoTopUp: { amount, maxTimes }` deposits `amount` when the channel is short of funds, at most `maxTimes` times per session (default 1). After a top-up the server may not see the deposit yet (RPC node lagging, cached state). If it still answers "needs funds" while the channel, on-chain, covers the voucher, the client waits and sends **the same voucher** again (up to 5 times, about 15 seconds overall): no new signature and no second deposit.
 
 The `SpendingPolicy`:
 
@@ -614,7 +623,7 @@ The errors "a signature cannot fix" are `insufficient_deposit`, `channel_not_fou
 
 In addition, the client always refuses a challenge that asks for a different chain, escrow or token than the `ChannelManager`'s (the signed voucher would be unusable), and runs all these checks **before** any automatic top-up, so a malicious server cannot make the agent deposit funds towards a provider that is not allowed.
 
-The credentials cache is **per resource**, not just per URL: on MCP every call goes to `POST /mcp`, and using the price of one tool for another would sign wrong vouchers. The cached macaroon is dropped 30 seconds before the expiry read from its caveats. A lower price never causes a 402, so the client learns it from the `X-L402-Next-Cumulative` header of the previous answer.
+The credentials cache is **per resource**, not just per URL: on MCP every call goes to `POST /mcp`, and using the price of one tool for another would sign wrong vouchers. That is why the client reads the body of JSON requests, even when it comes as a `Request`, a stream or binary data; the same body is sent again on every attempt. The cached macaroon is dropped 30 seconds before the expiry read from its caveats. A lower price never causes a 402, so the client learns it from the `X-L402-Next-Cumulative` header of the previous answer.
 
 ### 7.4 The MCP client (`mcp.ts`)
 
@@ -637,7 +646,7 @@ It examines **all** pending vouchers (the limit is configurable with `maxScan`).
 
 For each voucher:
 
-1. reads the channel's on-chain state (if the read fails, that voucher is skipped with `read_failed` and retried on the next run, without stopping the rest);
+1. reads the channel's on-chain state (if the read fails, that voucher is reported as `read_failed` and retried on the next run, without stopping the rest);
 2. if the amount is ≤ the on-chain floor, the voucher was already settled (or voided by a refund): it is marked as settled and removed from the pending set;
 3. computes the settlement **deadline**: the earliest among the voucher expiry, the channel expiry, the end of the window of a close request, and the session key expiry;
 4. if the voucher or the session key has expired, the escrow refuses it: it is reported as `deadline_passed` and, an hour after the voucher's own expiry, forgotten. If only the channel deadline has passed it is still collected, as long as the payer has not withdrawn;
@@ -648,7 +657,26 @@ The selected vouchers are sorted by deadline (most urgent first). `plan()` retur
 
 ### 8.2 Execution (`settleAll()` and `settle()`)
 
-`settleAll()` settles everything that is due, one `settleBatch` transaction every `batchSize` channels. A failing batch does not stop the others. It returns the transactions sent (`batches`) and the vouchers that could not be settled or examined, with the reason (`failures`).
+```ts
+const settler = new Settler({
+  store, publicClient, walletClient, account, escrow, tokenDecimals, tokenSymbol,
+  minSettleAmount: 10_000n,
+});
+const { batches, failures } = await settler.settleAll();
+for (const failure of failures) console.warn(describeFailure(failure));
+```
+
+`settleAll()` settles everything that is due, one `settleBatch` transaction every `batchSize` channels (default 50). A failing batch does not stop the others. It returns the transactions sent (`batches`) and the vouchers that could not be settled or examined (`failures`), each with the reason:
+
+| `reason` | What happened | What to do |
+|---|---|---|
+| `read_failed` | The RPC node did not answer | Retried on the next run; if it goes on, check the node |
+| `simulation_failed` | The escrow would refuse the voucher | The detail says why: often it is the wrong provider key |
+| `transaction_failed` | The batch transaction failed or was not confirmed | Retried on the next run |
+| `channel_not_found` | The channel does not exist on this escrow | Check `ESCROW_ADDRESS` and `CHAIN_ID` |
+| `deadline_passed` | Voucher or session key expired before being settled | The settler was down for too long. The amount is recovered only if the payer signs another voucher, which includes it |
+
+Vouchers below the threshold (`below_threshold`) or already settled (`already_settled_or_void`) are not errors: they only appear in the plan.
 
 `settle()` executes a single batch, and throws `SettlementFailed` if there was something to settle but nothing could be. For each batch:
 
@@ -657,7 +685,7 @@ The selected vouchers are sorted by deadline (most urgent first). `plan()` retur
 3. sends the transaction and **checks the receipt status**: if it is `reverted`, it throws an error and marks nothing as settled;
 4. marks the vouchers as settled in the store.
 
-`settleIndividually()` does the same with one transaction per channel (more expensive, but it isolates every error).
+`settleIndividually()` settles everything with one transaction per channel (more expensive, but it isolates every error).
 
 `startSettlerLoop(settler, intervalMs)` runs `settleAll()` at regular intervals, never overlapping two runs, and logs every failure.
 
@@ -717,7 +745,7 @@ So far: 4 calls, 2750 sat, **0 transactions**.
 
 ## 10. Deadlines and why they are linked
 
-The provider can settle a voucher only as long as **all** of these hold: the voucher has not expired, the channel has not been emptied by the payer, the session key (if used) is still valid. The earliest of these dates is the **deadline**.
+The provider can settle a voucher only as long as **all** of these hold: the voucher has not expired, the channel has not been emptied by the payer, the session key (if used) is still valid. The earliest of these dates is the **deadline**: until then settlement is guaranteed. (Past the channel's one the escrow still pays, but only until the payer withdraws.)
 
 ```
 voucher accepted                                                  deadline
@@ -732,7 +760,7 @@ To avoid working for free, the parameters must satisfy these relations:
 | Relation | Why |
 |---|---|
 | `voucherTtl` > `minVoucherTimeLeft` | Otherwise the server would refuse the vouchers it suggests itself (`resolveConfig` checks it) |
-| `expiryBuffer` > settler interval | At least one settler run falls inside the "urgent" window |
+| `expiryBuffer` > settler interval | At least one settler run falls inside the "urgent" window (the CLI warns if this does not hold) |
 | `expiryBuffer` < `minVoucherTimeLeft` and `minChannelTimeLeft` | A freshly accepted voucher is not already urgent |
 | `CLOSE_CHALLENGE_PERIOD` (24h) ≫ `chainCacheTtlMs` (15 s) | The server's optimistic cache does not expose the provider |
 
@@ -746,9 +774,9 @@ With the defaults (24h vouchers, 2h margins, 1.5h buffer, settler every hour) ev
 
 | Variable | Used by | Notes |
 |---|---|---|
-| `CHAIN_ID`, `RPC_URL` | all | 8453 Base, 84532 Base Sepolia, 42161 Arbitrum, 10 Optimism |
+| `CHAIN_ID`, `RPC_URL` | all | 8453 Base, 84532 Base Sepolia, 42161 Arbitrum, 421614 Arbitrum Sepolia, 10 Optimism, 11155420 Optimism Sepolia |
 | `ESCROW_ADDRESS` | all | Output of the deployment |
-| `TOKEN_ADDRESS`, `TOKEN_SYMBOL`, `TOKEN_DECIMALS` | server, settler | cbBTC on Base: `0xcbB7…33Bf`, 8 decimals |
+| `TOKEN_ADDRESS`, `TOKEN_SYMBOL`, `TOKEN_DECIMALS` | server; the settler uses symbol and decimals | cbBTC on Base: `0xcbB7…33Bf`, 8 decimals |
 | `SERVICE_NAME`, `PORT` | server | |
 | `PROVIDER_PRIVATE_KEY` | server, settler | The wallet that collects: in production, in a KMS/HSM |
 | `MACAROON_ROOT_KEY` | server | `openssl rand -hex 32`; rotating it invalidates every macaroon |
@@ -758,16 +786,20 @@ With the defaults (24h vouchers, 2h margins, 1.5h buffer, settler every hour) ev
 | `MCP_SERVER_URL`, `AGENT_PRIVATE_KEY`, `BUNDLER_URL`, `DAILY_CAP`, `MAX_PRICE_PER_CALL` | agent | Without `BUNDLER_URL` the agent uses an EOA |
 | `DEPLOYER_PRIVATE_KEY`, `ESCROW_OWNER`, `FEE_RECIPIENT`, `PROTOCOL_FEE_BPS`, `CHAIN` | deployment | Empty or `0x` = default value |
 
-The examples and the settler CLI automatically load the `.env` file of the folder they are started from.
+The examples and the settler CLI automatically load the `.env` file of the folder they are started from; the deploy script loads the one at the root of the repository. Variables already set in the environment win.
+
+`.env` contains private keys: it must never be in a folder served by a web server. If you work under XAMPP's `htdocs`, the `.htaccess` file at the root blocks files starting with a dot; with other servers you have to do it yourself.
 
 ### 11.2 Going-to-production sequence
 
-1. `npm install && npm run compile:contracts`
-2. Deploy the escrow: `node packages/contracts/tools/deploy.mjs` (or `forge script`).
-3. Configure `.env` (escrow, token, keys, Redis).
+1. `npm install && npm run compile:contracts && npm run build`
+2. Copy `.env.example` to `.env` and fill in the deployment section, then deploy the escrow: `npm run deploy -w @l402-el2/contracts` (or `forge script`).
+3. Complete `.env` with the `ESCROW_ADDRESS` and `CHAIN_ID` printed by the script, token, keys and Redis.
 4. Start the MCP server (use `examples/server.ts` as a template).
-5. `npm run build` and start `npx l402-settler loop` next to the server, with the same Redis.
-6. On the agent side: `ChannelManager` + `connectPaidMcpClient` with a restrictive `SpendingPolicy` and a capped session key. The session key cap is compared with the channel's cumulative counter: it must be set **above the counter's current value**, as `examples/agent.ts` does (`channels.getCumulative(provider) + dailyCap`). An absolute cap becomes unusable as soon as the channel has spent that amount in total.
+5. Start `npx l402-settler loop` next to the server, with the same Redis, and watch its log: every voucher it could not settle is a `NOT settled` line.
+6. On the agent side: `ChannelManager` + `connectPaidMcpClient` with a restrictive `SpendingPolicy` and a capped session key. The session key cap is compared with the channel's cumulative counter: it must be set **above the counter's current value**, as `examples/agent.ts` does (`channels.getCumulative(provider) + dailyCap`). An absolute cap becomes unusable as soon as the channel has spent that amount in total. Leave room for vouchers accepted and not settled yet too: the server counts from them.
+
+**Changing escrow.** The contract is not upgradeable: a fix means deploying a new one. Settle everything on the old one first (`MIN_SETTLE_AMOUNT=0 npx l402-settler once`), then change `ESCROW_ADDRESS` for server and settler. Payers withdraw from the old channel and open one on the new escrow.
 
 ### 11.3 Choosing prices
 
@@ -785,6 +817,7 @@ Prices are in base units. With cbBTC (8 decimals) and BTC at $100,000, 1 sat ≈
 | `forge test` | 20 Solidity tests, including a fuzz test (needs `forge-std`, see README) |
 | `npm run example:e2e` | Full integration: contracts, MCP server, agent with a session key, payments, agent restart, settler |
 | `npm run typecheck` | Type checking of every package |
+| `npm test` | Contract and TypeScript, one after the other |
 
 `packages/contracts/tools/evm.mjs` starts an in-process EVM (the same engine as Hardhat Network) exposed as a viem client: that is what makes it possible to test everything without installing nodes or Foundry.
 
@@ -812,6 +845,8 @@ Prices are in base units. With cbBTC (8 decimals) and BTC at $100,000, 1 sat ≈
 - **Proof `type: "tx"`** is defined but not implemented.
 - **Rate limiting** must be added according to your traffic (the `rate_limited` code already exists).
 - **Idle MCP sessions** stay in memory until the client closes them.
+- **A call to a tool that does not exist is charged** at the default price: the server does not know which tools are registered. With `default: 0n` and the paid tools listed one by one it costs nothing.
+- **A voucher signed above the deposit** and refused by the server stays in the provider's hands: it becomes settleable if later deposits cover it, even after a withdrawal. It never exceeds what the payer signed.
 
 ---
 
@@ -961,7 +996,7 @@ X1 was reported privately by an external researcher; X2 and X3 came up while ver
 | **Challenge** | The 402 response with macaroon and payment request |
 | **Channel** | A payer → provider deposit for one token |
 | **Cumulative floor** | `claimed + refunded`: the next voucher must exceed it |
-| **Deadline** | The last moment a voucher can be settled |
+| **Deadline** | The last moment a voucher can certainly be settled |
 | **EIP-712** | Standard for signing structured data in a readable way that cannot be reused elsewhere |
 | **Gatekeeper** | The server component that issues challenges and verifies payments |
 | **Macaroon** | Credential with a chained HMAC signature and caveats |
