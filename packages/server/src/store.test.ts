@@ -50,6 +50,34 @@ function storeContract(name: string, makeStore: () => Promise<VoucherStore>) {
       expect(results.filter((r) => r.ok)).toHaveLength(1);
     });
 
+    it("checks the price against the voucher that is current when it writes", async () => {
+      // All the requests read the same latest voucher (100) and price (250), then race:
+      // each voucher is 1 above the previous one, and above the minimum they computed.
+      const channel = `0x${"56".repeat(32)}` as Hex;
+      await store.advance(voucher(100n, channel), 0n);
+      const results = await Promise.all(
+        Array.from({ length: 10 }, (_, i) => store.advance(voucher(350n + BigInt(i), channel), 350n, 250n)),
+      );
+      expect(results.filter((r) => r.ok)).toHaveLength(1);
+      expect((await store.get(channel))?.cumulativeAmount).toBe("350");
+
+      // Vouchers that do pay for every call still get through, one after the other.
+      const honest = await Promise.all([600n, 850n].map((amount) => store.advance(voucher(amount, channel), 600n, 250n)));
+      expect(honest.map((r) => r.ok)).toEqual([true, true]);
+    });
+
+    it("adds the price exactly on uint256-sized amounts", async () => {
+      const channel = `0x${"78".repeat(32)}` as Hex;
+      const current = 999_999_999_999_999_999_999_999_999_999n; // a carry on every digit
+      await store.advance(voucher(current, channel), 0n);
+      expect((await store.advance(voucher(current + 249n, channel), 0n, 250n)).ok).toBe(false);
+      expect((await store.advance(voucher(current + 250n, channel), 0n, 250n)).ok).toBe(true);
+
+      const max = 2n ** 256n - 1n;
+      expect((await store.advance(voucher(max - 1n, channel), 0n, 250n)).ok).toBe(true);
+      expect((await store.advance(voucher(max, channel), 0n, 250n)).ok).toBe(false);
+    });
+
     it("keeps a channel pending when a newer voucher arrives after the settled one", async () => {
       const channel = `0x${"12".repeat(32)}` as Hex;
       await store.advance(voucher(1_000n, channel), 0n);
@@ -80,6 +108,21 @@ function storeContract(name: string, makeStore: () => Promise<VoucherStore>) {
 }
 
 storeContract("MemoryVoucherStore", async () => new MemoryVoucherStore());
+
+describe("RedisVoucherStore keys", () => {
+  it("keeps the vouchers of different escrows and chains apart", async () => {
+    const data = new Map<string, string>();
+    const redis = { get: async (key: string) => data.get(key) ?? null } as unknown as RedisLike;
+    const scope = { chainId: 84532, escrow: `0x${"AA".repeat(20)}` as Hex };
+    const key = `l402:84532:0x${"aa".repeat(20)}:voucher:${CHANNEL}`;
+    data.set(key, JSON.stringify({ ...voucher(200_000n), padded: "" }));
+
+    expect((await new RedisVoucherStore(redis, "l402", scope).get(CHANNEL))?.cumulativeAmount).toBe("200000");
+    expect(await new RedisVoucherStore(redis, "l402", { ...scope, chainId: 8453 }).get(CHANNEL)).toBeUndefined();
+    expect(await new RedisVoucherStore(redis, "l402", { ...scope, escrow: CHANNEL }).get(CHANNEL)).toBeUndefined();
+    expect(await new RedisVoucherStore(redis, "l402").get(CHANNEL)).toBeUndefined(); // the old, unscoped keys
+  });
+});
 
 const redisUrl = process.env.REDIS_URL;
 if (redisUrl) {

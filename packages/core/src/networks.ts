@@ -1,5 +1,5 @@
-import type { Address } from "viem";
-import { base, baseSepolia, arbitrum, optimism } from "viem/chains";
+import type { Address, Chain } from "viem";
+import { arbitrum, arbitrumSepolia, base, baseSepolia, optimism, optimismSepolia } from "viem/chains";
 import type { PaymentNetwork } from "./types.js";
 
 /**
@@ -72,9 +72,11 @@ export const TOKENS: Record<number, Record<string, TokenInfo>> = {
   },
 };
 
-export const SUPPORTED_CHAINS = [base, baseSepolia, arbitrum, optimism];
+// The explicit `Chain` types keep the generated .d.ts independent of viem's internal file
+// layout: inferring them breaks the build (TS2742) with recent viem versions.
+export const SUPPORTED_CHAINS: Chain[] = [base, baseSepolia, arbitrum, arbitrumSepolia, optimism, optimismSepolia];
 
-export function getChain(chainId: number) {
+export function getChain(chainId: number): Chain {
   const chain = SUPPORTED_CHAINS.find((c) => c.id === chainId);
   if (!chain) throw new Error(`Unsupported chain: ${chainId}`);
   return chain;

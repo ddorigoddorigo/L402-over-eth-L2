@@ -24,8 +24,9 @@ export interface SmartAccountOptions {
  *
  * In this protocol it serves two purposes:
  *  - running `approve` + `openChannel` in a single atomic UserOperation;
- *  - having vouchers verified via ERC-1271, so session keys can be rotated
- *    without ever moving the channel funds.
+ *  - owning the channel, so session keys can be rotated without ever moving its
+ *    funds. Vouchers should be signed by a session key (`createSessionKeyWallet`):
+ *    servers refuse the ERC-1271 signatures of the account itself by default.
  */
 export async function createBaseSmartAccountWallet(options: SmartAccountOptions): Promise<{
   wallet: L402Wallet;

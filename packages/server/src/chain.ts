@@ -28,7 +28,7 @@ export interface DelegationState {
 
 interface CacheEntry<T> {
   value: T;
-  expiresAt: number;
+  readAt: number;
 }
 
 /**
@@ -39,6 +39,8 @@ interface CacheEntry<T> {
  * a voucher a few seconds after the payer changed something on-chain. Every
  * payer action that can hurt the provider (closing, revoking a session key) only
  * takes effect after the contract's 24-hour grace period, which dwarfs the TTL.
+ * The other direction matters too: a payer that has just funded its channel must not
+ * be refused because of an older cached state, see `maxAgeMs` in `getChannel`.
  */
 export class ChainReader {
   private readonly channels = new Map<string, CacheEntry<ChannelState>>();
@@ -64,11 +66,15 @@ export class ChainReader {
     return this.channels.get(channelId.toLowerCase())?.value;
   }
 
-  async getChannel(channelId: Hex, { fresh = false } = {}): Promise<ChannelState> {
+  /**
+   * @param options.fresh Skip the cache.
+   * @param options.maxAgeMs Accept a cached state only if it is at most this old (default: the TTL).
+   */
+  async getChannel(channelId: Hex, { fresh = false, maxAgeMs = this.ttlMs } = {}): Promise<ChannelState> {
     const key = channelId.toLowerCase();
     if (!fresh) {
       const cached = this.channels.get(key);
-      if (cached && cached.expiresAt > Date.now()) return cached.value;
+      if (cached && this.isRecent(cached, maxAgeMs)) return cached.value;
     }
     return this.dedupe(`channel:${key}:${fresh}`, async () => {
       const raw = (await this.client.readContract({
@@ -91,7 +97,7 @@ export class ChainReader {
     const key = `${payer.toLowerCase()}:${signer.toLowerCase()}`;
     if (!fresh) {
       const cached = this.delegations.get(key);
-      if (cached && cached.expiresAt > Date.now()) return cached.value;
+      if (cached && this.isRecent(cached, this.ttlMs)) return cached.value;
     }
     return this.dedupe(`delegation:${key}:${fresh}`, async () => {
       const [maxCumulative, validUntil, active] = (await this.client.readContract({
@@ -111,10 +117,15 @@ export class ChainReader {
     this.channels.delete(channelId.toLowerCase());
   }
 
+  /** Within the TTL, and within `maxAgeMs` if that is stricter. */
+  private isRecent(entry: CacheEntry<unknown>, maxAgeMs: number): boolean {
+    return Date.now() - entry.readAt < Math.min(maxAgeMs, this.ttlMs);
+  }
+
   /** Stores an entry, evicting the oldest ones beyond `maxEntries` (Map keeps insertion order). */
   private remember<T>(cache: Map<string, CacheEntry<T>>, key: string, value: T): void {
     cache.delete(key); // re-insert so that refreshed keys become the newest
-    cache.set(key, { value, expiresAt: Date.now() + this.ttlMs });
+    cache.set(key, { value, readAt: Date.now() });
     while (cache.size > this.maxEntries) {
       const oldest = cache.keys().next().value;
       if (oldest === undefined) break;
@@ -126,7 +137,13 @@ export class ChainReader {
   private async dedupe<T>(key: string, load: () => Promise<T>): Promise<T> {
     const existing = this.inflight.get(key) as Promise<T> | undefined;
     if (existing) return existing;
-    const promise = load().finally(() => this.inflight.delete(key));
+    const promise = load()
+      .catch((error: unknown) => {
+        // viem puts the RPC URL in its messages, often with an API key in it, and an
+        // unhandled Express error is shown to the client: keep the details in `cause`.
+        throw new Error("Cannot read the escrow state from the RPC node", { cause: error });
+      })
+      .finally(() => this.inflight.delete(key));
     this.inflight.set(key, promise);
     return promise;
   }

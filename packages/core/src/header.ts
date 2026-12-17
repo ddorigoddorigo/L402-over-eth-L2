@@ -45,9 +45,11 @@ function isHexString(value: unknown): value is Hex {
   return typeof value === "string" && /^0x([0-9a-fA-F]{2})*$/.test(value);
 }
 
-/** Non-negative integer written in base 10, as used for uint256 amounts. */
+const MAX_UINT256 = 2n ** 256n - 1n;
+
+/** Non-negative integer written in base 10 that fits in a uint256. */
 function isUintString(value: unknown): value is string {
-  return typeof value === "string" && /^\d{1,78}$/.test(value);
+  return typeof value === "string" && /^\d{1,78}$/.test(value) && BigInt(value) <= MAX_UINT256;
 }
 
 function isUint64Number(value: unknown): value is number {
@@ -116,13 +118,15 @@ export interface ParsedChallenge {
 
 /** Extracts the challenge from a `WWW-Authenticate` header. */
 export function parseChallengeHeader(header: string): ParsedChallenge {
-  const trimmed = header.trim();
-  if (!trimmed.toUpperCase().startsWith(`${L402_SCHEME} `)) {
-    throw new Error(`WWW-Authenticate header is not L402: ${trimmed.slice(0, 40)}`);
+  // Several challenges may share one header (RFC 9110): `Bearer realm="api", L402 macaroon=...`.
+  const start = header.search(new RegExp(`(?:^|,)\\s*${L402_SCHEME}\\s`, "i"));
+  if (start < 0) {
+    throw new Error(`WWW-Authenticate header is not L402: ${header.trim().slice(0, 40)}`);
   }
   const params = new Map<string, string>();
-  for (const match of trimmed.matchAll(/(\w+)\s*=\s*"([^"]*)"/g)) {
-    params.set(match[1]!.toLowerCase(), match[2]!);
+  for (const match of header.slice(start).matchAll(/(\w+)\s*=\s*"([^"]*)"/g)) {
+    const name = match[1]!.toLowerCase();
+    if (!params.has(name)) params.set(name, match[2]!); // later ones may belong to another challenge
   }
 
   const macaroonRaw = params.get("macaroon");

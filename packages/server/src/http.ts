@@ -27,7 +27,8 @@ declare global {
 export interface L402MiddlewareOptions {
   /**
    * Maps the request to a resource name (and therefore a price).
-   * Default: the path.
+   * Default: the path. Names starting with "/" are matched against the price list
+   * ignoring case, trailing slashes and percent-encoding, as Express does.
    */
   resourceOf?: (req: Request) => string;
   /** Returns true if the request is free (health checks, discovery, ...). */
@@ -72,15 +73,21 @@ export function setPaymentHeaders(res: Response, result: AuthorizeResult): void 
  * Resources priced at 0 are passed through without asking for payment.
  */
 export function l402Middleware(gatekeeper: Gatekeeper, options: L402MiddlewareOptions = {}): RequestHandler {
-  const resourceOf = options.resourceOf ?? ((req: Request) => req.path);
+  const resourceOf = (req: Request): string => {
+    const resource = options.resourceOf ? options.resourceOf(req) : req.path;
+    // Under `app.use("/api", ...)` Express strips "/api" from `req.path`: the price list
+    // may use either the full path or the one relative to the mount point.
+    const fullPath = resource === req.path ? gatekeeper.listedPath(req.baseUrl + req.path) : undefined;
+    return fullPath ?? gatekeeper.listedPath(resource) ?? resource;
+  };
 
   return async (req: Request, res: Response, next: NextFunction) => {
-    if (options.isFree?.(req)) return next();
-
-    const resource = resourceOf(req);
-    if (gatekeeper.priceOf(resource) === 0n) return next();
-
     try {
+      if (options.isFree?.(req)) return next();
+
+      const resource = resourceOf(req);
+      if (gatekeeper.priceOf(resource) === 0n) return next();
+
       const payerHint = req.header(PAYER_HEADER);
       const result = await gatekeeper.authorize({
         authorization: req.header("authorization"),

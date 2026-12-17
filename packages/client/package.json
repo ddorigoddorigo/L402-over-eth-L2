@@ -16,7 +16,7 @@
   ],
   "scripts": {
     "build": "tsc -b",
-    "test": "vitest run"
+    "test": "vitest run --root ../.. packages/client/"
   },
   "dependencies": {
     "@l402-el2/core": "*",

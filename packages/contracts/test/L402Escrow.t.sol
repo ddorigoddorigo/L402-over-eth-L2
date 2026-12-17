@@ -5,6 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import {L402Escrow} from "../src/L402Escrow.sol";
 import {MockBTC} from "../src/mocks/MockBTC.sol";
 import {MockSmartAccount} from "../src/mocks/MockSmartAccount.sol";
+import {MockWETH9} from "../src/mocks/MockWETH9.sol";
 
 /// @dev Needs forge-std (`npm i -D forge-std@github:foundry-rs/forge-std` or
 ///      `forge install foundry-rs/forge-std`, see remappings.txt).
@@ -256,6 +257,35 @@ contract L402EscrowTest is Test {
         assertEq(token.balanceOf(provider), 2e6);
     }
 
+    /// @dev Any code at the signer's address used to disable ECDSA, which is what an
+    ///      EIP-7702 delegation does. `vm.etch` reproduces it on every EVM version; the
+    ///      real type-4 transaction is covered by tools/escrow.test.mjs.
+    function test_SignerGainingCode_DoesNotVoidVouchers() public {
+        bytes32 channelId = _open(DEPOSIT);
+        L402Escrow.Voucher memory v1 = _voucher(channelId, 2e6, 1);
+        L402Escrow.Voucher memory v2 = _voucher(channelId, 5e6, 2);
+        bytes memory sig1 = _sign(payerPk, v1);
+        bytes memory sig2 = _sign(sessionPk, v2);
+        bytes memory forged = _sign(outsiderPk, v1);
+        vm.prank(payer);
+        escrow.authorizeSigner(sessionKey, 1e7, uint64(block.timestamp + 2 days));
+
+        // `owner` is zero in their storage: isValidSignature rejects everything.
+        bytes memory rejecting = address(new MockSmartAccount(outsider)).code;
+        vm.etch(payer, rejecting);
+        vm.etch(sessionKey, rejecting);
+
+        vm.prank(provider);
+        vm.expectRevert(L402Escrow.InvalidSignature.selector);
+        escrow.settle(v1, forged, address(0));
+
+        vm.prank(provider);
+        escrow.settle(v1, sig1, address(0));
+        vm.prank(provider);
+        escrow.settle(v2, sig2, sessionKey);
+        assertEq(token.balanceOf(provider), 5e6);
+    }
+
     function test_SettleBatch() public {
         uint256 n = 3;
         L402Escrow.Voucher[] memory vouchers = new L402Escrow.Voucher[](n);
@@ -334,6 +364,28 @@ contract L402EscrowTest is Test {
 
         assertEq(token.balanceOf(treasury), 1e7 / 100);
         assertEq(token.balanceOf(provider), 1e7 - 1e7 / 100);
+    }
+
+    /// @dev WETH9 has no `receiveWithAuthorization`: its fallback succeeds without moving anything.
+    function test_RevertWhen_TokenFallbackSwallowsAuthorization() public {
+        MockWETH9 weth = new MockWETH9();
+        vm.deal(payer, 1 ether);
+        vm.startPrank(payer);
+        weth.deposit{value: 1 ether}();
+        weth.approve(address(escrow), 1 ether);
+        escrow.openChannel(provider, address(weth), 1 ether, DURATION);
+        vm.stopPrank();
+
+        uint256 validBefore = block.timestamp + 1 days;
+        bytes32 nonce =
+            escrow.computeAuthNonce(outsider, treasury, address(weth), 1 ether, DURATION, validBefore);
+        vm.expectRevert(L402Escrow.DepositNotReceived.selector);
+        escrow.openChannelWithAuthorization(
+            outsider, treasury, address(weth), 1 ether, DURATION, 0, validBefore, nonce, ""
+        );
+
+        assertEq(escrow.available(escrow.computeChannelId(outsider, treasury, address(weth))), 0);
+        assertEq(weth.balanceOf(address(escrow)), 1 ether);
     }
 
     function testFuzz_CumulativeVouchersNeverOverpay(uint96[8] memory amounts) public {

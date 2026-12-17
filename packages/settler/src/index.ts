@@ -1,2 +1,10 @@
-export { Settler, startSettlerLoop } from "./settler.js";
-export type { SettlerConfig, SettlementPlan, PlannedSettlement, SettlementResult, SkipReason } from "./settler.js";
+export { Settler, SettlementFailed, describeFailure, startSettlerLoop } from "./settler.js";
+export type {
+  SettlerConfig,
+  SettlementPlan,
+  PlannedSettlement,
+  SettlementResult,
+  FullSettlementResult,
+  SkippedVoucher,
+  SkipReason,
+} from "./settler.js";

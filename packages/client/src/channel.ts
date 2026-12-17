@@ -67,8 +67,9 @@ export interface SignedNext {
  *
  * The cumulative state is kept in memory to avoid an RPC read before every
  * signature. The server still communicates the next expected amount in every
- * 402 challenge, so the client re-synchronizes on its own (`syncCumulative`)
- * even after a restart.
+ * 402 challenge, so `createL402Fetch` re-synchronizes on its own even after a
+ * restart, from the server's last voucher (`adoptServerState`) or from the chain
+ * (`syncCumulative`).
  *
  * Liability model: the provider can always settle the HIGHEST voucher ever
  * signed, so `getCumulative()` tracks that maximum. Signing a voucher for a lower
@@ -76,8 +77,10 @@ export interface SignedNext {
  */
 export class ChannelManager {
   private readonly options: Required<ChannelManagerOptions>;
-  /** Highest cumulative amount signed so far, per provider. */
+  /** Highest cumulative amount signed (or known to be consumed) so far, per provider. */
   private readonly cumulative = new Map<string, bigint>();
+  /** How much of it was added by vouchers signed here, per provider. */
+  private readonly spent = new Map<string, bigint>();
   private readonly nonces = new Map<string, bigint>();
 
   constructor(options: ChannelManagerOptions) {
@@ -214,6 +217,15 @@ export class ChannelManager {
   }
 
   /**
+   * How much the vouchers signed by this manager added to the liability. Unlike
+   * `getCumulative` it ignores what was already consumed before (amounts learned from the
+   * chain or from the server), so this is the number to compare with a budget.
+   */
+  getSpent(provider: Address): bigint {
+    return this.spent.get(provider.toLowerCase()) ?? 0n;
+  }
+
+  /**
    * Re-synchronizes with a voucher the server says it accepted (the payment
    * request's `lastVoucher`), e.g. after this process restarted and lost its
    * in-memory counter.
@@ -227,8 +239,7 @@ export class ChannelManager {
    */
   async adoptServerState(provider: Address, proof: SerializedSignedVoucher): Promise<bigint> {
     const { voucher, signature, signer } = signedVoucherFromProof({ type: "voucher", ...proof });
-    const before = this.getCumulative(provider);
-    if (voucher.cumulativeAmount <= before) return 0n;
+    if (voucher.cumulativeAmount <= this.getCumulative(provider)) return 0n;
     if (voucher.channelId.toLowerCase() !== this.channelId(provider).toLowerCase()) return 0n;
     if (voucher.validUntil <= BigInt(Math.floor(Date.now() / 1000))) return 0n;
 
@@ -237,6 +248,8 @@ export class ChannelManager {
     if (!(await this.isOurSigner(declared, voucher.cumulativeAmount))) return 0n;
     if (!(await this.isValidSignature(declared, voucher, signature))) return 0n;
 
+    // Read again: concurrent calls may have raised the counter during the checks above.
+    const before = this.getCumulative(provider);
     this.setCumulative(provider, voucher.cumulativeAmount);
     return this.getCumulative(provider) - before;
   }
@@ -302,7 +315,10 @@ export class ChannelManager {
 
     const nonce = (this.nonces.get(key) ?? 0n) + 1n;
     this.nonces.set(key, nonce);
-    if (increment > 0n) this.cumulative.set(key, target);
+    if (increment > 0n) {
+      this.cumulative.set(key, target);
+      this.spent.set(key, this.getSpent(provider) + increment);
+    }
 
     const voucher: Voucher = {
       channelId: this.channelId(provider),
@@ -315,7 +331,10 @@ export class ChannelManager {
       signature = await this.options.wallet.signVoucher(this.options.chainId, this.options.escrow, voucher);
     } catch (error) {
       // Nothing was signed: release the reservation, unless another call built on it meanwhile.
-      if (increment > 0n && this.cumulative.get(key) === target) this.cumulative.set(key, current);
+      if (increment > 0n && this.cumulative.get(key) === target) {
+        this.cumulative.set(key, current);
+        this.spent.set(key, this.getSpent(provider) - increment);
+      }
       throw error;
     }
     return { voucher, signature, signer: this.options.wallet.signerAddress, increment };

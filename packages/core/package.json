@@ -16,7 +16,7 @@
   ],
   "scripts": {
     "build": "tsc -b",
-    "test": "vitest run"
+    "test": "vitest run --root ../.. packages/core/"
   },
   "dependencies": {
     "viem": "^2.21.55"

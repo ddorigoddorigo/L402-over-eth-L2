@@ -23,27 +23,30 @@ export interface AdvanceResult {
 /**
  * Storage for the latest vouchers.
  *
- * `advance` MUST be atomic per `channelId`: two concurrent requests from the same
- * agent must not both get the same cumulative amount accepted. Without
- * atomicity a malicious client could fire N requests in parallel and pay for one.
+ * `advance` MUST be atomic per `channelId`, price check included: the caller works
+ * out `minCumulative` from a voucher it read earlier, and another request may have
+ * advanced the channel in the meantime. A store that only checks that amounts grow
+ * lets a malicious client fire N requests in parallel, each 1 unit above the
+ * previous one, and pay for a single call.
  */
 export interface VoucherStore {
   /** Latest voucher accepted for the channel. */
   get(channelId: Hex): Promise<StoredVoucher | undefined>;
 
   /**
-   * Accepts the voucher only if `cumulativeAmount >= minCumulative` and it is
-   * strictly greater than the stored one. Atomic.
+   * Accepts the voucher only if `cumulativeAmount >= minCumulative` and it exceeds
+   * the voucher stored at that moment by at least `minIncrement` (the price of the
+   * call; default 1, i.e. strictly greater). Atomic.
    */
-  advance(voucher: StoredVoucher, minCumulative: bigint): Promise<AdvanceResult>;
+  advance(voucher: StoredVoucher, minCumulative: bigint, minIncrement?: bigint): Promise<AdvanceResult>;
 
   /** Lists vouchers with an unsettled amount (used by the settler). */
   listPending(limit?: number): Promise<StoredVoucher[]>;
 
-  /** Records that the channel was settled on-chain up to `settledCumulative`. */
+  /** Records that there is nothing left to settle up to `settledCumulative` (settled, void or expired). */
   markSettled(channelId: Hex, settledCumulative: bigint): Promise<void>;
 
-  /** Cumulative amount already settled on-chain, to compute what is pending. */
+  /** Latest amount passed to `markSettled`, to compute what is pending. */
   getSettled(channelId: Hex): Promise<bigint>;
 
   /** Revokes a macaroon by tokenId. */

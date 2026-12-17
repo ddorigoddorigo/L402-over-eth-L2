@@ -1,4 +1,18 @@
-import { getAddress, isErc6492Signature, zeroAddress, type Address, type Hex } from "viem";
+import {
+  encodeFunctionData,
+  getAddress,
+  hashTypedData,
+  isErc6492Signature,
+  pad,
+  parseAbi,
+  recoverAddress,
+  size,
+  slice,
+  zeroAddress,
+  type Address,
+  type Hex,
+} from "viem";
+import { call } from "viem/actions";
 import {
   buildChallengeHeader,
   caveat,
@@ -23,7 +37,15 @@ import {
 } from "@l402-el2/core";
 
 import { ChainReader, type ChannelState } from "./chain.js";
-import { priceFor, resolveConfig, type GatekeeperConfig, type Price, type ResolvedConfig } from "./config.js";
+import {
+  listedPath,
+  listedUri,
+  priceFor,
+  resolveConfig,
+  type GatekeeperConfig,
+  type Price,
+  type ResolvedConfig,
+} from "./config.js";
 import type { StoredVoucher } from "./store/index.js";
 
 export interface ChallengeInput {
@@ -77,6 +99,33 @@ export type AuthorizeResult =
 /** Internal: a verification step either passes or explains why it failed. */
 type StepFailure = { code: L402ErrorCode; reason: string };
 
+const erc1271Abi = parseAbi(["function isValidSignature(bytes32 hash, bytes signature) view returns (bytes4)"]);
+const ERC1271_MAGIC_VALUE = pad("0x1626ba7e", { dir: "right" });
+
+/**
+ * Before refusing a payer because of cached on-chain state older than this, the state
+ * is read again: the payer may have just opened or topped up the channel. At most one
+ * extra read per channel in this window, so refusals cannot be used to flood the RPC.
+ */
+const REFUSAL_MAX_AGE_MS = 1_000;
+
+/** Longest description put in a challenge: it travels in a header, twice, and clients cap header sizes. */
+const MAX_DESCRIPTION_LENGTH = 200;
+
+/** Half the order of secp256k1: the escrow (OpenZeppelin ECDSA) rejects any `s` above it. */
+const SECP256K1_HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
+
+/**
+ * Whether the escrow can recover this signature: 65 bytes, `s` in the lower half
+ * and `v` equal to 27 or 28. viem also recovers signatures with `v` = 0/1 or a
+ * high `s`, which would be accepted here and then revert on-chain.
+ */
+function isCanonicalEcdsaSignature(signature: Hex): boolean {
+  if (size(signature) !== 65) return false;
+  const v = Number(slice(signature, 64, 65));
+  return (v === 27 || v === 28) && BigInt(slice(signature, 32, 64)) <= SECP256K1_HALF_N;
+}
+
 /**
  * The server-side brain of L402-EL2: it issues 402 challenges and verifies the
  * `Authorization: L402 <macaroon>:<voucher>` credentials of paid requests.
@@ -86,8 +135,10 @@ type StepFailure = { code: L402ErrorCode; reason: string };
  *   2. the macaroon is not revoked, is bound to a payer, has a valid HMAC chain
  *      and all its caveats hold;
  *   3. the voucher targets the payer's channel and lives long enough to be settled;
- *   4. the signer is the payer or a live session key within its cap;
- *   5. the EIP-712 signature is valid (EOA or ERC-1271 smart account);
+ *   4. the EIP-712 signature is one the escrow will accept: canonical ECDSA, or
+ *      ERC-1271 if the provider opted in (`acceptErc1271Signatures`);
+ *   5. the signer is the payer or a live session key within its cap. An ECDSA signature
+ *      is checked before this step, so that junk requests never cause an RPC call;
  *   6. the channel exists on-chain, will stay open long enough and covers the amount;
  *   7. the voucher pays at least the resource price on top of the last accepted one,
  *      and the store advances atomically (no double spending under concurrency).
@@ -108,6 +159,16 @@ export class Gatekeeper {
   /** Price of a resource according to the configured pricing policy. */
   priceOf(resource: string): Price {
     return priceFor(this.config.pricing, resource);
+  }
+
+  /** The priced HTTP path that `path` is an equivalent spelling of, if any. */
+  listedPath(path: string): string | undefined {
+    return listedPath(this.config.pricing, path);
+  }
+
+  /** The name a resource URI is billed under: equivalent spellings get the same one. */
+  resourceOfUri(uri: string): string {
+    return listedUri(this.config.pricing, uri);
   }
 
   private now(): number {
@@ -185,7 +246,7 @@ export class Gatekeeper {
       amount: price.toString(),
       validUntil: now + this.config.voucherTtl,
       minDeposit: this.config.minDeposit.toString(),
-      description: input.description ?? input.resource,
+      description: (input.description ?? input.resource).slice(0, MAX_DESCRIPTION_LENGTH),
       ...(channelId ? { channelId } : {}),
       ...(nextCumulative !== undefined ? { cumulativeAmount: nextCumulative.toString() } : {}),
       ...(lastVoucher ? { lastVoucher } : {}),
@@ -288,30 +349,39 @@ export class Gatekeeper {
     const voucherFailure = this.checkVoucher(voucher, channelId, now);
     if (voucherFailure) return fail(voucherFailure, payer);
 
-    // 4. Signer: the payer itself or a live session key.
+    // 4. Cryptographic signature check, with the same rules as the escrow.
     const signer = this.signerOf(signed, payer);
-    if (signer !== payer) {
-      const delegationFailure = await this.checkDelegation(payer, signer, voucher, now);
-      if (delegationFailure) return fail(delegationFailure, payer);
-    }
-
-    // 5. Cryptographic signature check (EOA or ERC-1271 smart account).
     if (isErc6492Signature(signed.signature)) {
       // ERC-6492 is how viem signs for smart accounts that are not deployed yet.
-      // viem can verify it off-chain, but the escrow (SignatureChecker / ERC-1271)
-      // cannot, so such a voucher could never be settled.
+      // The escrow cannot unwrap it, so such a voucher could never be settled.
       return fail(
         { code: "invalid_signature", reason: "ERC-6492 signatures cannot be settled: deploy the smart account first" },
         payer,
       );
     }
-    if (!(await this.verifyVoucherSignature(signer, voucher, signed.signature))) {
+    const hash = hashTypedData(voucherTypedData(this.config.chainId, this.config.escrow, voucher));
+    const signedWithKey = await this.isEcdsaSignature(signer, hash, signed.signature);
+    if (!signedWithKey && !this.config.acceptErc1271Signatures) {
+      const hint = "ERC-1271 smart account signatures are not accepted by this server: sign with a session key";
+      return fail({ code: "invalid_signature", reason: `Invalid voucher signature (${hint})` }, payer);
+    }
+
+    // 5. Signer: the payer itself or a live session key.
+    if (signer !== payer) {
+      const delegationFailure = await this.checkDelegation(payer, signer, voucher, now);
+      if (delegationFailure) return fail(delegationFailure, payer);
+    }
+    if (!signedWithKey && !(await this.isErc1271Signature(signer, hash, signed.signature))) {
       return fail({ code: "invalid_signature", reason: "Invalid voucher signature" }, payer);
     }
 
     // 6. On-chain coverage of the channel.
-    const channel = await this.chain.getChannel(channelId);
-    const channelFailure = this.checkChannel(channel, voucher, now);
+    let channel = await this.chain.getChannel(channelId);
+    let channelFailure = this.checkChannel(channel, voucher, now);
+    if (channelFailure) {
+      channel = await this.chain.getChannel(channelId, { maxAgeMs: REFUSAL_MAX_AGE_MS });
+      channelFailure = this.checkChannel(channel, voucher, now);
+    }
     if (channelFailure) return fail(channelFailure, payer);
 
     // 7. Price and atomic advance of the channel state (no concurrent double spending).
@@ -337,7 +407,9 @@ export class Gatekeeper {
       updatedAt: Date.now(),
       ...(signer !== payer ? { signer } : {}),
     };
-    const advanced = await this.config.store.advance(stored, required);
+    // `required` comes from a voucher read a moment ago: the store checks the price
+    // again, atomically, against the voucher that is current when it writes.
+    const advanced = await this.config.store.advance(stored, required, price);
     if (!advanced.ok) {
       return fail(
         {
@@ -439,20 +511,34 @@ export class Gatekeeper {
   }
 
   /**
-   * Verifies the EIP-712 signature. `publicClient.verifyTypedData` covers both
-   * EOAs (local ecrecover) and deployed ERC-4337 smart accounts (ERC-1271 call).
+   * First half of `L402Escrow._isValidVoucherSignature`: an ECDSA signature by `signer`.
+   * The second half is `isErc1271Signature`, used only if the provider opted in.
+   *
+   * `publicClient.verifyTypedData` is deliberately not used: it is more lenient than
+   * the escrow (non-canonical ECDSA, ERC-6492 and ERC-8010 wrappers, ECDSA fallback),
+   * and every signature accepted here but not on-chain is a call served for free.
    */
-  private async verifyVoucherSignature(signer: Address, voucher: Voucher, signature: Hex): Promise<boolean> {
-    const typedData = voucherTypedData(this.config.chainId, this.config.escrow, voucher);
+  private async isEcdsaSignature(signer: Address, hash: Hex, signature: Hex): Promise<boolean> {
+    if (!isCanonicalEcdsaSignature(signature)) return false;
     try {
-      return await this.config.publicClient.verifyTypedData({
-        address: signer,
-        domain: typedData.domain,
-        types: typedData.types,
-        primaryType: typedData.primaryType,
-        message: typedData.message as unknown as Record<string, unknown>,
-        signature,
-      });
+      return (await recoverAddress({ hash, signature })) === signer;
+    } catch {
+      return false;
+    }
+  }
+
+  private async isErc1271Signature(signer: Address, hash: Hex, signature: Hex): Promise<boolean> {
+    try {
+      // The payer chooses this contract: without `ccipRead: false` it could make the
+      // server fetch arbitrary URLs (EIP-3668).
+      const { data } = await call(
+        { ...this.config.publicClient, ccipRead: false },
+        {
+          to: signer,
+          data: encodeFunctionData({ abi: erc1271Abi, functionName: "isValidSignature", args: [hash, signature] }),
+        },
+      );
+      return data !== undefined && size(data) >= 32 && slice(data, 0, 32) === ERC1271_MAGIC_VALUE;
     } catch {
       return false;
     }

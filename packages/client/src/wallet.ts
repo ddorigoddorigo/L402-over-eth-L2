@@ -96,8 +96,11 @@ export interface SmartAccountLike {
  * Two concrete benefits for an AI agent:
  *  - atomic batching: `approve` + `openChannel` in one UserOperation, so even
  *    tokens without permit (WBTC) need a single confirmation;
- *  - vouchers are signed by the smart account and verified via ERC-1271, so the
- *    agent's key can be rotated without touching the channel.
+ *  - the owner key can be rotated without touching the channel.
+ *
+ * Vouchers signed directly by the smart account are ERC-1271 signatures, which the
+ * account can revoke: servers refuse them unless they set `acceptErc1271Signatures`.
+ * Pass this wallet as the `owner` of `createSessionKeyWallet` to pay any server.
  */
 export function createSmartAccountWallet(client: SmartAccountLike): L402Wallet {
   const address = getAddress(client.account.address);

@@ -80,7 +80,11 @@ function hmac(key: Uint8Array, data: string): Buffer {
 }
 
 function toKey(rootKey: Buffer | string): Buffer {
-  return Buffer.isBuffer(rootKey) ? rootKey : Buffer.from(rootKey, "hex");
+  if (Buffer.isBuffer(rootKey)) return rootKey;
+  // Buffer.from(..., "hex") stops at the first invalid character: a passphrase would
+  // silently become an empty key, and anyone could forge macaroons.
+  if (!/^([0-9a-f]{2})+$/i.test(rootKey)) throw new Error("rootKey must be a non-empty hex string (no 0x prefix)");
+  return Buffer.from(rootKey, "hex");
 }
 
 function signChain(rootKey: Uint8Array, identifier: MacaroonIdentifier, caveats: Caveat[]): Buffer {
@@ -254,7 +258,8 @@ export function verifyMacaroon(
     return { ok: false, code: "invalid_macaroon", reason: "Invalid macaroon signature" };
   }
   for (const caveat of macaroon.caveats) {
-    const actual = context[caveat.key];
+    // Own keys only: "toString" or "constructor" are not part of the context.
+    const actual = Object.hasOwn(context, caveat.key) ? context[caveat.key] : undefined;
     if (actual === undefined) {
       return {
         ok: false,

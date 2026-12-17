@@ -1,6 +1,17 @@
 import { describe, it, expect, beforeAll } from "vitest";
 import { randomBytes } from "node:crypto";
-import { getAddress, serializeErc6492Signature, type Address, type PublicClient } from "viem";
+import {
+  concat,
+  encodeFunctionData,
+  getAddress,
+  numberToHex,
+  parseSignature,
+  serializeErc6492Signature,
+  zeroAddress,
+  type Address,
+  type Hex,
+  type PublicClient,
+} from "viem";
 import {
   attenuate,
   buildAuthorizationHeader,
@@ -299,6 +310,36 @@ describe("authorization — attacks", () => {
     );
     expect(results.filter((r) => r.ok)).toHaveLength(1);
   });
+
+  it("N concurrent requests with slightly increasing vouchers cannot share one payment", async () => {
+    const before = BigInt((await ctx.store.get(ctx.channelId))!.cumulativeAmount);
+    const { header: first } = await validAuthorization("tool_a", { nonce: 110n });
+    const others = await Promise.all(
+      Array.from({ length: 9 }, (_, i) =>
+        validAuthorization("tool_a", { nonce: 111n + BigInt(i), cumulativeAmount: before + PRICE + 1n + BigInt(i) }),
+      ),
+    );
+    const results = await Promise.all(
+      [first, ...others.map((o) => o.header)].map((header) =>
+        ctx.gatekeeper.authorize({ authorization: header, resource: "tool_a" }),
+      ),
+    );
+    const served = BigInt(results.filter((r) => r.ok).length);
+    const paid = BigInt((await ctx.store.get(ctx.channelId))!.cumulativeAmount) - before;
+    expect(served).toBe(1n);
+    expect(paid).toBeGreaterThanOrEqual(served * PRICE);
+  });
+
+  it("concurrent requests that each pay the full price all get through", async () => {
+    const before = BigInt((await ctx.store.get(ctx.channelId))!.cumulativeAmount);
+    const paid = await Promise.all(
+      [1n, 2n, 3n].map((n) => validAuthorization("tool_a", { nonce: 120n + n, cumulativeAmount: before + PRICE * n })),
+    );
+    const results = await Promise.all(
+      paid.map(({ header }) => ctx.gatekeeper.authorize({ authorization: header, resource: "tool_a" })),
+    );
+    expect(results.map((r) => r.ok)).toEqual([true, true, true]);
+  });
 });
 
 describe("client-side attenuation", () => {
@@ -421,6 +462,74 @@ describe("settleability guarantees", () => {
     expect(result.challenge.paymentRequest.cumulativeAmount).toBe((10_000n + PRICE).toString());
   });
 
+  it("does not keep refusing a payer that has just opened its channel", async () => {
+    const { evm, escrow, token } = ctx;
+    const payer = evm.accounts[7]!;
+    const publicClient = evm.publicClient as PublicClient;
+    let reads = 0;
+    const counting = new Proxy(publicClient, {
+      get(target, property, receiver) {
+        if (property !== "readContract") return Reflect.get(target, property, receiver);
+        return (...args: unknown[]) => {
+          reads++;
+          return (target.readContract as (...a: unknown[]) => unknown)(...args);
+        };
+      },
+    });
+    const gatekeeper = new Gatekeeper({
+      service: "test.mcp",
+      rootKey: randomBytes(32),
+      provider: ctx.provider,
+      chainId: ctx.chainId,
+      escrow,
+      token,
+      tokenSymbol: "cbBTC",
+      tokenDecimals: 8,
+      publicClient: counting,
+      store: new MemoryVoucherStore(),
+      pricing: { default: PRICE }, // default cache TTL: 15 s
+    });
+    const challenge = await gatekeeper.challenge({ resource: "tool_a", payer: payer.address });
+    const voucher: Voucher = {
+      channelId: challenge.paymentRequest.channelId!,
+      cumulativeAmount: PRICE,
+      nonce: 1n,
+      validUntil: BigInt(challenge.paymentRequest.validUntil),
+    };
+    const signature = await payer.signTypedData(voucherTypedData(ctx.chainId, escrow, voucher));
+    const authorization = buildAuthorizationHeader(
+      challenge.macaroonEncoded,
+      proofFromSignedVoucher({ voucher, signature }),
+    );
+    const pay = async () => {
+      const result = await gatekeeper.authorize({ authorization, resource: "tool_a" });
+      return result.ok ? "ok" : result.code;
+    };
+
+    // Refusals in quick succession share one read: they cannot be used to flood the RPC.
+    for (let i = 0; i < 5; i++) expect(await pay()).toBe("channel_not_found");
+    expect(reads).toBe(1);
+
+    const { loadArtifact } = await import("../../contracts/tools/evm.mjs");
+    const write = async (index: number, address: Address, artifact: string, functionName: string, args: unknown[]) => {
+      const hash = await evm.wallets[index]!.writeContract({
+        address,
+        abi: loadArtifact(artifact).abi as never,
+        functionName,
+        args: args as never,
+        account: evm.accounts[index]!,
+        chain: evm.chain,
+      });
+      await publicClient.waitForTransactionReceipt({ hash });
+    };
+    await write(0, token, "MockBTC", "mint", [payer.address, DEPOSIT]);
+    await write(7, token, "MockBTC", "approve", [escrow, DEPOSIT]);
+    await write(7, escrow, "L402Escrow", "openChannel", [ctx.provider, token, DEPOSIT, 30n * 86400n]);
+
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    expect(await pay()).toBe("ok");
+  });
+
   it("stops accepting vouchers when the channel close was requested", async () => {
     const { evm, escrow, token } = ctx;
     const publicClient = evm.publicClient as PublicClient;
@@ -536,10 +645,206 @@ describe("payer binding, signature formats and resync", () => {
     expect(reads).toBe(0);
   });
 
+  it("does not touch the RPC for vouchers nobody signed", async () => {
+    let reads = 0;
+    const publicClient = new Proxy(ctx.evm.publicClient as PublicClient, {
+      get(target, property, receiver) {
+        if (property === "readContract") reads++;
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    const gatekeeper = new Gatekeeper({
+      service: "test.mcp",
+      rootKey: randomBytes(32),
+      provider: ctx.provider,
+      chainId: ctx.chainId,
+      escrow: ctx.escrow,
+      token: ctx.token,
+      tokenSymbol: "cbBTC",
+      tokenDecimals: 8,
+      publicClient,
+      store: new MemoryVoucherStore(),
+      pricing: { default: PRICE },
+    });
+    const { macaroonEncoded, paymentRequest } = await gatekeeper.challenge({ resource: "tool_a", payer: ctx.payer });
+    const voucher: Voucher = {
+      channelId: ctx.channelId,
+      cumulativeAmount: PRICE,
+      nonce: 1n,
+      validUntil: BigInt(paymentRequest.validUntil),
+    };
+    const signature = await ctx.signVoucher(voucher, 4);
+    for (let i = 0; i < 10; i++) {
+      // Each one names a different session key: the delegation cache cannot help.
+      const signer = getAddress(`0x${randomBytes(20).toString("hex")}`);
+      const result = await gatekeeper.authorize({
+        authorization: buildAuthorizationHeader(macaroonEncoded, proofFromSignedVoucher({ voucher, signature, signer })),
+        resource: "tool_a",
+      });
+      expect(result).toMatchObject({ ok: false, code: "invalid_signature" });
+    }
+    expect(reads).toBe(0);
+
+    // A real signature by a key the payer never delegated gets to the delegation check.
+    const signer = getAddress(ctx.evm.accounts[4]!.address);
+    const result = await gatekeeper.authorize({
+      authorization: buildAuthorizationHeader(macaroonEncoded, proofFromSignedVoucher({ voucher, signature, signer })),
+      resource: "tool_a",
+    });
+    expect(result).toMatchObject({ ok: false, code: "delegation_invalid" });
+  });
+
+  it("keeps challenges small whatever the resource is called", async () => {
+    const short = await ctx.gatekeeper.challenge({ resource: "tool_a" });
+    const long = await ctx.gatekeeper.challenge({ resource: `/${"a".repeat(50_000)}` });
+    expect(long.header.length).toBeLessThan(short.header.length + 1_000);
+  });
+
   it("offers the last accepted voucher so a restarted client can re-synchronize", async () => {
     const challenge = await ctx.gatekeeper.challenge({ resource: "tool_a", payer: ctx.payer });
     const stored = await ctx.store.get(ctx.channelId);
     expect(challenge.paymentRequest.lastVoucher?.cumulativeAmount).toBe(stored!.cumulativeAmount);
     expect(challenge.paymentRequest.lastVoucher?.signature).toBe(stored!.signature);
+  });
+});
+
+/**
+ * Every signature the server accepts must be settleable: whatever the gatekeeper
+ * accepts and the escrow rejects is a call served for free.
+ */
+describe("server and escrow agree on signatures", () => {
+  const SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+
+  /** Fresh EVM with an EOA payer (account 2) and a smart account payer owned by it, both with a channel. */
+  async function setupPayers() {
+    const evm = await startEvm();
+    const [deployer, provider, payer, outsider] = evm.accounts;
+    const publicClient = evm.publicClient as PublicClient;
+    const token = await evm.deploy("MockBTC");
+    const escrow = await evm.deploy("L402Escrow", [deployer!.address, deployer!.address, 0]);
+    const smartAccount = await evm.deploy("MockSmartAccount", [payer!.address]);
+
+    const send = async (index: number, contract: { address: Address; abi: unknown }, functionName: string, args: unknown[]) => {
+      const hash = await evm.wallets[index]!.writeContract({
+        address: contract.address,
+        abi: contract.abi as never,
+        functionName,
+        args: args as never,
+        account: evm.accounts[index]!,
+        chain: evm.chain,
+      });
+      await publicClient.waitForTransactionReceipt({ hash });
+    };
+    const open = [provider!.address, token.address, DEPOSIT, 30n * 86400n];
+    await send(0, token, "mint", [payer!.address, DEPOSIT]);
+    await send(0, token, "mint", [smartAccount.address, DEPOSIT]);
+    await send(2, token, "approve", [escrow.address, DEPOSIT]);
+    await send(2, escrow, "openChannel", open);
+    await send(2, smartAccount, "executeBatch", [
+      [token.address, escrow.address],
+      [
+        encodeFunctionData({ abi: token.abi, functionName: "approve", args: [escrow.address, DEPOSIT] }),
+        encodeFunctionData({ abi: escrow.abi, functionName: "openChannel", args: open }),
+      ],
+    ]);
+
+    /** Pays one call as `payerAddress`, and checks whether the escrow would settle the same voucher. */
+    const pay = async (
+      payerAddress: Address,
+      options: { acceptErc1271Signatures?: boolean; transform?: (signature: Hex) => Hex } = {},
+    ) => {
+      const gatekeeper = new Gatekeeper({
+        service: "test.mcp",
+        rootKey: randomBytes(32),
+        provider: getAddress(provider!.address),
+        chainId: evm.chain.id,
+        escrow: escrow.address,
+        token: token.address,
+        tokenSymbol: "cbBTC",
+        tokenDecimals: 8,
+        publicClient,
+        store: new MemoryVoucherStore(),
+        pricing: { default: PRICE },
+        ...(options.acceptErc1271Signatures ? { acceptErc1271Signatures: true } : {}),
+      });
+      const challenge = await gatekeeper.challenge({ resource: "tool_a", payer: payerAddress });
+      const voucher: Voucher = {
+        channelId: challenge.paymentRequest.channelId!,
+        cumulativeAmount: PRICE,
+        nonce: 1n,
+        validUntil: BigInt(challenge.paymentRequest.validUntil),
+      };
+      const plain = await payer!.signTypedData(voucherTypedData(evm.chain.id, escrow.address, voucher));
+      const signature = options.transform?.(plain) ?? plain;
+      const result = await gatekeeper.authorize({
+        authorization: buildAuthorizationHeader(
+          challenge.macaroonEncoded,
+          proofFromSignedVoucher({ voucher, signature }),
+        ),
+        resource: "tool_a",
+      });
+      const settleable = await publicClient
+        .simulateContract({
+          address: escrow.address,
+          abi: escrow.abi,
+          functionName: "settle",
+          args: [voucher, signature, zeroAddress],
+          account: provider!,
+        })
+        .then(() => true, () => false);
+      return { accepted: result.ok, reason: result.ok ? undefined : result.reason, settleable };
+    };
+
+    /** EIP-7702: the payer gets code that rejects every ERC-1271 signature. */
+    const delegateToRejectingCode = async () => {
+      const wallet = evm.wallets[2]!;
+      const authorization = await wallet.signAuthorization({
+        account: payer!,
+        contractAddress: smartAccount.address,
+        executor: "self",
+      });
+      const hash = await wallet.sendTransaction({
+        account: payer!,
+        chain: evm.chain,
+        to: outsider!.address,
+        authorizationList: [authorization],
+        gas: 200_000n,
+      });
+      await publicClient.waitForTransactionReceipt({ hash });
+      expect(await publicClient.getCode({ address: payer!.address })).toMatch(/^0xef0100/);
+    };
+
+    return { pay, payer: getAddress(payer!.address), smartAccount: getAddress(smartAccount.address), delegateToRejectingCode };
+  }
+
+  it("vouchers of a payer delegated with EIP-7702 are accepted and settleable", async () => {
+    const { pay, payer, delegateToRejectingCode } = await setupPayers();
+    await delegateToRejectingCode();
+    expect(await pay(payer)).toMatchObject({ accepted: true, settleable: true });
+  });
+
+  it("rejects non-canonical ECDSA signatures, which the escrow would reject", async () => {
+    const { pay, payer } = await setupPayers();
+    const zeroOneV = (signature: Hex) => {
+      const { r, s, yParity } = parseSignature(signature);
+      return concat([r, s, numberToHex(yParity, { size: 1 })]);
+    };
+    const highS = (signature: Hex) => {
+      const { r, s, yParity } = parseSignature(signature);
+      return concat([r, numberToHex(SECP256K1_N - BigInt(s), { size: 32 }), yParity ? "0x1b" : "0x1c"]);
+    };
+    expect(await pay(payer)).toMatchObject({ accepted: true, settleable: true });
+    for (const transform of [zeroOneV, highS]) {
+      expect(await pay(payer, { transform })).toMatchObject({ accepted: false, settleable: false });
+      expect(await pay(payer, { transform, acceptErc1271Signatures: true })).toMatchObject({ accepted: false });
+    }
+  });
+
+  it("accepts ERC-1271 signatures only when the provider opted in", async () => {
+    const { pay, smartAccount } = await setupPayers();
+    const refused = await pay(smartAccount);
+    expect(refused).toMatchObject({ accepted: false, settleable: true });
+    expect(refused.reason).toMatch(/ERC-1271/);
+    expect(await pay(smartAccount, { acceptErc1271Signatures: true })).toMatchObject({ accepted: true, settleable: true });
   });
 });

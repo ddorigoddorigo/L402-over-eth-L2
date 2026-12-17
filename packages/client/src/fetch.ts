@@ -6,6 +6,7 @@ import {
   macaroonExpiry,
   parseChallengeHeader,
   proofFromSignedVoucher,
+  NEXT_CUMULATIVE_HEADER,
   PAYER_HEADER,
   type Macaroon,
   type PaymentRequest,
@@ -15,7 +16,11 @@ import type { ChannelManager } from "./channel.js";
 
 /** Spending limits enforced client-side, before anything is signed. */
 export interface SpendingPolicy {
-  /** Maximum amount a single call may add to the liability. */
+  /**
+   * Maximum amount a single call may add to the liability, retries included. With many
+   * parallel calls to the same provider keep it at a few times the price: vouchers that
+   * arrive out of order are refused and have to be signed again for a higher amount.
+   */
   maxPricePerCall: bigint;
   /** Total budget for the whole agent session. */
   totalBudget: bigint;
@@ -80,6 +85,14 @@ interface PaymentTerms {
   source?: PaymentRequest;
 }
 
+/** What one call of the paying `fetch` has signed so far, over all its attempts. */
+interface CallSpending {
+  /** Sum of the increments. */
+  signed: bigint;
+  /** Cumulative amount of the latest voucher. */
+  cumulative: bigint;
+}
+
 /** Errors that go away by depositing more funds into the channel. */
 const NEEDS_FUNDING = new Set(["insufficient_deposit", "channel_not_found", "channel_closing"]);
 /**
@@ -89,11 +102,18 @@ const NEEDS_FUNDING = new Set(["insufficient_deposit", "channel_not_found", "cha
 const UNPAYABLE = new Set([...NEEDS_FUNDING, "delegation_invalid"]);
 /** Retries after the first 402/401 before giving up. */
 const MAX_PAYMENT_ATTEMPTS = 3;
+/**
+ * Waits before presenting a voucher again after a top-up, if the server still says the
+ * channel has no funds: its RPC node or its on-chain cache may lag behind the confirmed
+ * deposit. Together they outlast the server's default cache TTL (15 s).
+ */
+const TOP_UP_RETRY_DELAYS_MS = [500, 1_000, 2_000, 4_000, 8_000];
 /** Stop reusing a cached macaroon this many seconds before it expires. */
 const MACAROON_SAFETY_MARGIN = 30;
 const DEFAULT_VOUCHER_TTL = 86_400;
 
 const nowSeconds = () => Math.floor(Date.now() / 1000);
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 function termsFrom(request: PaymentRequest): PaymentTerms {
   return {
@@ -121,7 +141,7 @@ export function createL402Fetch(options: L402FetchOptions): typeof globalThis.fe
   const { channels, policy } = options;
   const baseFetch = options.fetch ?? globalThis.fetch;
   const credentials = new Map<string, CachedCredential>();
-  /** Cumulative amount already signed when the session started, per provider. */
+  /** What the ChannelManager had already spent when the session started, per provider. */
   const baseline = new Map<string, bigint>();
   let topUps = 0;
 
@@ -131,19 +151,20 @@ export function createL402Fetch(options: L402FetchOptions): typeof globalThis.fe
    * It is not the sum of the prices seen: vouchers are cumulative, so the
    * agent's liability is always the highest amount signed. If a signature is
    * wasted (price changed, re-alignment 402) the next voucher absorbs it and it
-   * must not be counted twice.
+   * must not be counted twice. It is not the growth of that amount either, which
+   * also rises when the client learns about older vouchers or refunds.
    */
   function spentSoFar(): bigint {
     let total = 0n;
     for (const [provider, start] of baseline) {
-      total += channels.getCumulative(provider as Address) - start;
+      total += channels.getSpent(provider as Address) - start;
     }
     return total;
   }
 
   function rememberBaseline(provider: Address): void {
     const key = provider.toLowerCase();
-    if (!baseline.has(key)) baseline.set(key, channels.getCumulative(provider));
+    if (!baseline.has(key)) baseline.set(key, channels.getSpent(provider));
   }
 
   /**
@@ -151,7 +172,7 @@ export function createL402Fetch(options: L402FetchOptions): typeof globalThis.fe
    * URL: on MCP every call hits `POST /mcp`, and reusing the price of one tool
    * for another would sign wrong vouchers.
    */
-  function credentialKey(url: string, method: string, body: RequestInit["body"]): string {
+  function credentialKey(url: string, method: string, body: string | undefined): string {
     const parsed = new URL(url);
     return `${method.toUpperCase()} ${parsed.origin}${parsed.pathname} ${jsonRpcResource(body) ?? ""}`.trimEnd();
   }
@@ -191,20 +212,22 @@ export function createL402Fetch(options: L402FetchOptions): typeof globalThis.fe
     }
   }
 
-  async function authorizationFor(terms: PaymentTerms, macaroon: Macaroon, url: string): Promise<string> {
+  async function authorizationFor(
+    terms: PaymentTerms,
+    macaroon: Macaroon,
+    url: string,
+    call: CallSpending,
+  ): Promise<string> {
     rememberBaseline(terms.provider);
     assertAllowed(terms);
 
-    // After a restart the local counter may be behind what the server already
-    // holds. Adopting a verified voucher is not new spending of this session, so
-    // the baseline moves up by the same amount.
-    if (terms.lastVoucher) {
-      const raised = await channels.adoptServerState(terms.provider, terms.lastVoucher);
-      if (raised > 0n) {
-        const key = terms.provider.toLowerCase();
-        baseline.set(key, (baseline.get(key) ?? 0n) + raised);
-      }
-    }
+    // After a restart the local counter may be behind what the server already holds: a
+    // voucher it can prove, or an amount already settled or refunded on-chain.
+    const isBehind = () =>
+      terms.cumulativeAmount !== undefined &&
+      terms.cumulativeAmount > channels.getCumulative(terms.provider) + terms.price;
+    if (terms.lastVoucher) await channels.adoptServerState(terms.provider, terms.lastVoucher);
+    if (isBehind()) await channels.syncCumulative(terms.provider).catch(() => undefined);
 
     // The server proposes the cumulative amount; if it did not, we compute it.
     const target = terms.cumulativeAmount ?? channels.getCumulative(terms.provider) + terms.price;
@@ -212,9 +235,10 @@ export function createL402Fetch(options: L402FetchOptions): typeof globalThis.fe
     const signed = await channels.signNext(terms.provider, target, {
       validUntil: terms.validUntil,
       approve: (increment) => {
-        if (increment > policy.maxPricePerCall) {
+        if (call.signed + increment > policy.maxPricePerCall) {
           throw new PaymentRefused(
-            `The server asks for ${increment} more than already signed, above the per-call maximum (${policy.maxPricePerCall})`,
+            `The server asks for ${increment} more than already signed, above the per-call maximum (${policy.maxPricePerCall}` +
+              `${call.signed > 0n ? `, of which ${call.signed} already used by this call` : ""})`,
             terms.source,
           );
         }
@@ -228,6 +252,8 @@ export function createL402Fetch(options: L402FetchOptions): typeof globalThis.fe
       },
     });
 
+    call.signed += signed.increment;
+    call.cumulative = target;
     options.onPayment?.({ provider: terms.provider, amount: signed.increment, cumulative: target, url });
 
     return buildAuthorizationHeader(
@@ -236,10 +262,36 @@ export function createL402Fetch(options: L402FetchOptions): typeof globalThis.fe
     );
   }
 
+  /** Whether the server refuses for lack of funds although the channel, on-chain, covers what was signed. */
+  async function hasNotSeenDeposit(response: Response, provider: Address): Promise<boolean> {
+    if (response.status !== 402 || !NEEDS_FUNDING.has((await readErrorCode(response)) ?? "")) return false;
+    const channel = await channels.snapshot(provider).catch(() => undefined);
+    // The deposit was confirmed moments ago: if it cannot be read back now, assume it is there.
+    return channel === undefined || channel.deposited >= channels.getCumulative(provider);
+  }
+
+  /**
+   * A lower price never causes a 402, so a cached one would be paid until the macaroon
+   * expires. The server announces the next cumulative amount, i.e. the current price.
+   */
+  function learnLowerPrice(key: string, response: Response, call: CallSpending): void {
+    const next = response.headers.get(NEXT_CUMULATIVE_HEADER);
+    const cached = credentials.get(key);
+    if (!cached || !next || !/^\d{1,78}$/.test(next)) return;
+    const price = BigInt(next) - call.cumulative;
+    if (price > 0n && price < cached.price) cached.price = price;
+  }
+
   return async function l402Fetch(input, init) {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     const method = init?.method ?? (input instanceof Request ? input.method : "GET");
-    const key = credentialKey(url, method, init?.body);
+    // The request may be sent several times, but a stream can only be read once.
+    if (init?.body instanceof ReadableStream) {
+      init = { ...init, body: await new Response(init.body).arrayBuffer() };
+    }
+    const send = () => baseFetch(input instanceof Request ? input.clone() : input, { ...init, headers });
+    const key = credentialKey(url, method, await bodyText(input, init));
+    const call: CallSpending = { signed: 0n, cumulative: 0n };
 
     const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
     headers.set(PAYER_HEADER, channels.address);
@@ -259,6 +311,7 @@ export function createL402Fetch(options: L402FetchOptions): typeof globalThis.fe
           },
           cached.macaroon,
           url,
+          call,
         );
         headers.set("authorization", authorization);
       } catch (error) {
@@ -267,8 +320,11 @@ export function createL402Fetch(options: L402FetchOptions): typeof globalThis.fe
       }
     }
 
-    let response = await baseFetch(input, { ...init, headers });
-    if (response.status !== 402 && response.status !== 401) return response;
+    let response = await send();
+    if (response.status !== 402 && response.status !== 401) {
+      if (call.cumulative > 0n) learnLowerPrice(key, response, call);
+      return response;
+    }
 
     // The cached macaroon is no longer good: start again from the challenge.
     credentials.delete(key);
@@ -289,16 +345,28 @@ export function createL402Fetch(options: L402FetchOptions): typeof globalThis.fe
       // Insufficient deposit: possibly top up the channel and retry.
       const errorCode = (await readErrorCode(response)) ?? "";
       const canTopUp = options.autoTopUp !== undefined && topUps < (options.autoTopUp.maxTimes ?? 1);
+      let toppedUp = false;
       if (NEEDS_FUNDING.has(errorCode) && canTopUp) {
         assertAllowed(terms);
         topUps++;
         await channels.open(terms.provider, options.autoTopUp!.amount);
+        toppedUp = true;
       } else if (UNPAYABLE.has(errorCode)) {
         return response; // a new signature would not help: let the caller see the error
       }
 
-      headers.set("authorization", await authorizationFor(terms, macaroon, url));
-      response = await baseFetch(input, { ...init, headers });
+      headers.set("authorization", await authorizationFor(terms, macaroon, url, call));
+      response = await send();
+      if (toppedUp) {
+        // Same voucher again, nothing new is signed: a second deposit would not help.
+        for (const delay of TOP_UP_RETRY_DELAYS_MS) {
+          if (!(await hasNotSeenDeposit(response, terms.provider))) break;
+          await sleep(delay);
+          response = await send();
+        }
+        // Still ignoring the deposit: give up instead of depositing again.
+        if (await hasNotSeenDeposit(response, terms.provider)) return response;
+      }
 
       if (response.status !== 402 && response.status !== 401) {
         const now = nowSeconds();
@@ -322,11 +390,23 @@ export function createL402Fetch(options: L402FetchOptions): typeof globalThis.fe
 }
 
 /**
+ * Body of a request as text, if it may be a JSON-RPC message. Without it the price of one
+ * tool could be reused for another: on MCP they all share the same URL.
+ */
+async function bodyText(input: Parameters<typeof fetch>[0], init: RequestInit | undefined): Promise<string | undefined> {
+  if (typeof init?.body === "string") return init.body;
+  if (init?.body == null && !(input instanceof Request && input.body)) return undefined;
+  const type = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined)).get("content-type");
+  if (!type?.includes("json")) return undefined;
+  return init?.body == null ? (input as Request).clone().text() : new Response(init.body).text();
+}
+
+/**
  * If the body is a JSON-RPC message (MCP transport), returns the billed
  * resource: the tool name for `tools/call`, otherwise the method.
  */
-function jsonRpcResource(body: RequestInit["body"]): string | undefined {
-  if (typeof body !== "string") return undefined;
+function jsonRpcResource(body: string | undefined): string | undefined {
+  if (body === undefined) return undefined;
   let parsed: unknown;
   try {
     parsed = JSON.parse(body);

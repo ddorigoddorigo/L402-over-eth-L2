@@ -43,7 +43,7 @@ const PRICING = {
   },
 };
 
-async function buildStore(): Promise<VoucherStore> {
+async function buildStore(chainId: number, escrow: `0x${string}`): Promise<VoucherStore> {
   const url = process.env.REDIS_URL;
   if (!url) {
     console.warn(
@@ -59,7 +59,8 @@ async function buildStore(): Promise<VoucherStore> {
     Redis?: new (url: string) => unknown;
   };
   const Redis = ioredis.Redis ?? ioredis.default;
-  return new RedisVoucherStore(new Redis(url) as never, process.env.REDIS_PREFIX || "l402");
+  // The scope keeps the vouchers of different escrows apart, e.g. after deploying a new one.
+  return new RedisVoucherStore(new Redis(url) as never, process.env.REDIS_PREFIX || "l402", { chainId, escrow });
 }
 
 async function main() {
@@ -67,6 +68,8 @@ async function main() {
   const providerAccount = privateKeyToAccount(required("PROVIDER_PRIVATE_KEY") as `0x${string}`);
   const tokenDecimals = Number(process.env.TOKEN_DECIMALS || 8);
   const tokenSymbol = process.env.TOKEN_SYMBOL || "cbBTC";
+
+  const escrow = required("ESCROW_ADDRESS") as `0x${string}`;
 
   const publicClient = createPublicClient({ chain, transport: http(process.env.RPC_URL || undefined) }) as PublicClient;
 
@@ -76,12 +79,12 @@ async function main() {
     rootKey: Buffer.from(required("MACAROON_ROOT_KEY"), "hex"),
     provider: getAddress(providerAccount.address),
     chainId: chain.id,
-    escrow: required("ESCROW_ADDRESS") as `0x${string}`,
+    escrow,
     token: required("TOKEN_ADDRESS") as `0x${string}`,
     tokenSymbol,
     tokenDecimals,
     publicClient,
-    store: await buildStore(),
+    store: await buildStore(chain.id, escrow),
     pricing: PRICING,
     macaroonTtl: 3600,
     voucherTtl: 86_400, // vouchers must outlive the settler interval (see minVoucherTimeLeft)

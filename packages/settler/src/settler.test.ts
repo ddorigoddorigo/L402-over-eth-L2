@@ -1,10 +1,11 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { getAddress, zeroAddress, type Address, type Hex, type PublicClient } from "viem";
 import { computeChannelId, voucherTypedData, type Voucher } from "@l402-el2/core";
 import { MemoryVoucherStore } from "@l402-el2/server";
 
 import { startEvm, type TestEvm } from "../../contracts/tools/evm.mjs";
-import { Settler } from "./settler.js";
+import { amountFromEnv, integerFromEnv } from "./env.js";
+import { SettlementFailed, Settler, startSettlerLoop } from "./settler.js";
 
 const DAY = 86_400n;
 const DEPOSIT = 1_000_000n;
@@ -81,6 +82,20 @@ beforeAll(async () => {
 
 function settlerFor(store: MemoryVoucherStore, minSettleAmount = 1n, expiryBuffer = 2 * 3600) {
   return new Settler(settlerConfig(store, minSettleAmount, expiryBuffer));
+}
+
+function channelOf(payerIndex: number): Hex {
+  return computeChannelId(getAddress(ctx.evm.accounts[payerIndex]!.address), ctx.provider, ctx.token.address);
+}
+
+/** Stores a valid voucher of each payer, all towards the test provider. */
+async function storeWith(...vouchers: { payer: number; channelId: Hex; amount: bigint }[]) {
+  const store = new MemoryVoucherStore();
+  for (const { payer, channelId, amount } of vouchers) {
+    const { voucher, signature } = await ctx.signedVoucher(payer, channelId, amount);
+    await remember(store, payer, voucher, signature);
+  }
+  return store;
 }
 
 function settlerConfig(store: MemoryVoucherStore, minSettleAmount = 1n, expiryBuffer = 2 * 3600) {
@@ -186,5 +201,154 @@ describe("Settler", () => {
     // ...while the default scans every pending channel.
     const plan = await settlerFor(store, 10_000n).plan();
     expect(plan.items.map((item) => item.voucher.channelId)).toEqual([big]);
+  });
+
+  it("settles everything that is due, in as many transactions as needed", async () => {
+    await ctx.openChannel(4, 30n * DAY);
+    const store = await storeWith(...[2, 3, 4].map((payer) => ({ payer, channelId: channelOf(payer), amount: 5_000n })));
+    const settler = new Settler({ ...settlerConfig(store), batchSize: 2 });
+    expect((await settler.plan()).deferred).toBe(1);
+    expect(await settler.describe()).toMatch(/3 channels .* in 2 transactions/);
+
+    const { batches, failures } = await settler.settleAll();
+    expect(batches.map((batch) => batch.settled)).toEqual([2, 1]);
+    expect(failures).toEqual([]);
+    expect(await store.listPending()).toHaveLength(0);
+  });
+
+  it("goes on with the next batch when one fails, and reports what was left out", async () => {
+    const store = await storeWith({ payer: 2, channelId: channelOf(2), amount: 6_000n }, { payer: 3, channelId: channelOf(3), amount: 6_000n });
+    const wallet = ctx.evm.wallets[1]!;
+    let sent = 0;
+    const flaky = new Proxy(wallet, {
+      get: (target, property, receiver) =>
+        property === "writeContract" && sent++ === 0
+          ? async () => Promise.reject(new Error("nonce too low"))
+          : Reflect.get(target, property, receiver),
+    });
+    const { batches, failures } = await new Settler({ ...settlerConfig(store), walletClient: flaky, batchSize: 1 }).settleAll();
+    expect(batches).toHaveLength(1);
+    expect(failures).toMatchObject([{ reason: "transaction_failed", pending: 1_000n, detail: "nonce too low" }]);
+    expect(await store.listPending()).toHaveLength(1); // retried on the next run
+  });
+
+  it("does not report a failure as nothing to settle", async () => {
+    const store = await storeWith({ payer: 2, channelId: channelOf(2), amount: 7_000n });
+
+    // Wrong key: the escrow refuses every voucher.
+    const stranger = { account: ctx.evm.accounts[6]!, walletClient: ctx.evm.wallets[6]! };
+    const wrongKey = new Settler({ ...settlerConfig(store), ...stranger });
+    await expect(wrongKey.settle()).rejects.toBeInstanceOf(SettlementFailed);
+    expect((await wrongKey.settleAll()).failures).toMatchObject([{ reason: "simulation_failed" }]);
+
+    // RPC node down.
+    const publicClient = new Proxy(ctx.publicClient, {
+      get: (target, property, receiver) =>
+        property === "readContract" ? async () => Promise.reject(new Error("ECONNREFUSED")) : Reflect.get(target, property, receiver),
+    });
+    const offline = new Settler({ ...settlerConfig(store), publicClient });
+    await expect(offline.settle()).rejects.toThrow(/ECONNREFUSED/);
+    expect((await offline.settleAll()).failures).toMatchObject([{ reason: "read_failed", detail: "ECONNREFUSED" }]);
+  });
+
+  // These two move the clocks forward: keep them last.
+  describe("after a deadline", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+    async function sleepFor(seconds: number) {
+      await ctx.evm.increaseTime(seconds);
+      vi.setSystemTime(Date.now() + seconds * 1000);
+    }
+
+    it("still collects from an expired channel if the payer has not withdrawn", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const channelId = await ctx.openChannel(0, 3_600n);
+      const store = await storeWith({ payer: 0, channelId, amount: 9_000n });
+      await sleepFor(3 * 3_600); // the settler was down for three hours
+
+      const before = await ctx.balanceOf(ctx.provider);
+      const { batches, failures } = await settlerFor(store, 10_000n).settleAll();
+      expect(failures).toEqual([]);
+      expect(batches).toHaveLength(1);
+      expect((await ctx.balanceOf(ctx.provider)) - before).toBe(9_000n);
+    });
+
+    it("keeps a voucher whose session key has expired: the payer may extend the delegation", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const chainNow = async () => (await ctx.publicClient.getBlock()).timestamp;
+      vi.setSystemTime(Number(await chainNow()) * 1000);
+      const key = ctx.evm.accounts[8]!;
+      const channelId = await ctx.openChannel(9, 30n * DAY);
+      await ctx.send(9, ctx.escrow, "authorizeSigner", [key.address, DEPOSIT, (await chainNow()) + 3_600n]);
+      const { voucher, signature } = await ctx.signedVoucher(8, channelId, 2_000n);
+      const store = new MemoryVoucherStore();
+      await store.advance(
+        {
+          channelId,
+          payer: getAddress(ctx.evm.accounts[9]!.address),
+          signer: getAddress(key.address),
+          cumulativeAmount: "2000",
+          nonce: Number(voucher.nonce),
+          validUntil: Number(voucher.validUntil),
+          signature,
+          updatedAt: 0,
+        },
+        0n,
+      );
+      const settler = settlerFor(store);
+
+      await sleepFor(3 * 3_600);
+      expect((await settler.settleAll()).failures).toMatchObject([{ reason: "deadline_passed" }]);
+      await ctx.send(9, ctx.escrow, "authorizeSigner", [key.address, DEPOSIT, (await chainNow()) + DAY]);
+      expect((await settler.settleAll()).batches).toHaveLength(1);
+    });
+
+    it("reports an expired voucher, then forgets it", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Number((await ctx.publicClient.getBlock()).timestamp) * 1000);
+      const store = await storeWith({ payer: 3, channelId: channelOf(3), amount: 8_000n }); // valid for 10 days
+      const settler = settlerFor(store);
+      const reasons = async () => (await settler.settleAll()).failures.map((failure) => failure.reason);
+
+      await sleepFor(10 * 86_400 + 60);
+      expect(await reasons()).toEqual(["deadline_passed"]);
+      expect(await store.listPending()).toHaveLength(1);
+      await sleepFor(2 * 3_600);
+      expect(await reasons()).toEqual(["deadline_passed"]);
+      expect(await reasons()).toEqual([]);
+      expect(await store.listPending()).toHaveLength(0);
+    });
+  });
+});
+
+describe("settler configuration", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("refuses numbers that would silently turn the settler off", () => {
+    for (const batchSize of [NaN, 0, -1, 1.5]) {
+      expect(() => new Settler({ ...settlerConfig(new MemoryVoucherStore()), batchSize }), `${batchSize}`).toThrow(/batchSize/);
+    }
+    expect(() => settlerFor(new MemoryVoucherStore(), 1n, NaN)).toThrow(/expiryBuffer/);
+    for (const interval of [NaN, 0, 2 ** 31]) {
+      expect(() => startSettlerLoop(settlerFor(new MemoryVoucherStore()), interval), `${interval}`).toThrow(/interval/);
+    }
+  });
+
+  it("reads only whole numbers from the environment", () => {
+    for (const value of ["1h", "0.0001", "-1", "1e3"]) {
+      vi.stubEnv("SETTLE_TEST", value);
+      expect(() => integerFromEnv("SETTLE_TEST", 5), value).toThrow(/SETTLE_TEST/);
+      expect(() => amountFromEnv("SETTLE_TEST", 5n), value).toThrow(/SETTLE_TEST/);
+    }
+    vi.stubEnv("SETTLE_TEST", "0");
+    expect(() => integerFromEnv("SETTLE_TEST", 5)).toThrow(/at least 1/);
+    expect(amountFromEnv("SETTLE_TEST", 5n)).toBe(0n);
+    vi.stubEnv("SETTLE_TEST", "");
+    expect(integerFromEnv("SETTLE_TEST", 5)).toBe(5);
+    vi.stubEnv("SETTLE_TEST", "20000000000000000"); // 0.02 of an 18-decimal token
+    expect(amountFromEnv("SETTLE_TEST", 5n)).toBe(20_000_000_000_000_000n);
   });
 });

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomBytes } from "node:crypto";
 import type { Address, Hex, PublicClient } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
@@ -6,12 +6,13 @@ import {
   buildChallengeHeader,
   computeChannelId,
   mintMacaroon,
+  parseAuthorizationHeader,
   proofFromSignedVoucher,
   voucherTypedData,
   type PaymentRequest,
 } from "@l402-el2/core";
 
-import { ChannelManager } from "./channel.js";
+import { ChannelManager, type ChannelSnapshot } from "./channel.js";
 import { createL402Fetch, PaymentRefused } from "./fetch.js";
 import type { L402Wallet } from "./wallet.js";
 
@@ -205,6 +206,197 @@ describe("recovery and unpayable challenges", () => {
     });
     await expect(l402Fetch("http://server.test/tool")).rejects.toBeInstanceOf(PaymentRefused);
     expect(channels.getCumulative(PROVIDER)).toBe(0n);
+  });
+
+  /** A server that keeps its own floor, like the real one, and checks nothing else. */
+  function countingServer({ floor = 0n, price = 100n, lastVoucher }: { floor?: bigint; price?: bigint; lastVoucher?: PaymentRequest["lastVoucher"] }) {
+    const server = {
+      price,
+      floor,
+      fetch: vi.fn<typeof fetch>(async (_input, init) => {
+        const authorization = (init!.headers as Headers).get("authorization");
+        const required = server.floor + server.price;
+        const refuse = (error: string) =>
+          challengeResponse({ amount: `${server.price}`, cumulativeAmount: `${required}`, lastVoucher }, error);
+        if (!authorization) return refuse("missing_credentials");
+        const { proof } = parseAuthorizationHeader(authorization);
+        const signed = proof.type === "voucher" ? BigInt(proof.cumulativeAmount) : 0n;
+        if (signed < required) return refuse("insufficient_payment");
+        server.floor = signed;
+        return new Response("ok", { headers: { "x-l402-next-cumulative": `${signed + server.price}` } });
+      }),
+    };
+    return server;
+  }
+
+  it("parallel calls after a restart cannot stretch the budget", async () => {
+    const channels = realChannels();
+    const server = countingServer({ floor: 25_000n, lastVoucher: await serverVoucher(owner, 25_000n) });
+    let paid = 0n;
+    const l402Fetch = createL402Fetch({
+      channels,
+      policy: { maxPricePerCall: 1_000n, totalBudget: 1_000n },
+      fetch: server.fetch,
+      onPayment: ({ amount }) => (paid += amount),
+    });
+    // All of them adopt the same 25 000 voucher: it must not be credited to the budget.
+    await Promise.allSettled(Array.from({ length: 5 }, (_, i) => l402Fetch(`http://server.test/${i}`)));
+    await expect(
+      (async () => {
+        for (let i = 0; i < 50; i++) await l402Fetch("http://server.test/loop");
+      })(),
+    ).rejects.toThrow(/Budget exhausted/);
+    expect(paid).toBe(1_000n);
+    expect(channels.getSpent(PROVIDER)).toBe(1_000n);
+  });
+
+  it("caps what one call adds to the liability over all its attempts", async () => {
+    const channels = realChannels();
+    // Always asks for a bit more, and never serves anything.
+    const greedy = vi.fn<typeof fetch>(async () =>
+      challengeResponse({ amount: "1", cumulativeAmount: `${channels.getCumulative(PROVIDER) + 900n}` }, "insufficient_payment"),
+    );
+    const l402Fetch = createL402Fetch({ channels, policy: { maxPricePerCall: 1_000n, totalBudget: 100_000n }, fetch: greedy });
+    await expect(l402Fetch("http://server.test/tool")).rejects.toBeInstanceOf(PaymentRefused);
+    expect(channels.getSpent(PROVIDER)).toBe(900n);
+  });
+
+  describe("when the server counts from an amount consumed on-chain", () => {
+    const onChain = (channels: ChannelManager, cumulativeFloor: bigint) =>
+      vi.spyOn(channels, "snapshot").mockResolvedValue({ deposited: 1_000_000n, cumulativeFloor } as ChannelSnapshot);
+
+    it("re-synchronizes from the chain if the last voucher has expired", async () => {
+      const channels = realChannels();
+      onChain(channels, 25_000n);
+      const expired = { ...(await serverVoucher(owner, 25_000n)), validUntil: Math.floor(Date.now() / 1000) - 60 };
+      const server = countingServer({ floor: 25_000n, lastVoucher: expired });
+      const l402Fetch = createL402Fetch({ channels, policy: { maxPricePerCall: 1_000n, totalBudget: 1_000n }, fetch: server.fetch });
+      expect((await l402Fetch("http://server.test/tool")).status).toBe(200);
+      expect(channels.getSpent(PROVIDER)).toBe(100n); // a refund or an old settlement is not spending
+    });
+
+    it("refuses an amount that neither a voucher nor the chain can explain", async () => {
+      const channels = realChannels();
+      onChain(channels, 5_000n);
+      const l402Fetch = createL402Fetch({
+        channels,
+        policy: { maxPricePerCall: 1_000n, totalBudget: 100_000n },
+        fetch: countingServer({ floor: 25_000n }).fetch,
+      });
+      await expect(l402Fetch("http://server.test/tool")).rejects.toThrow(/asks for 20100 more than already signed/);
+      expect(channels.getSpent(PROVIDER)).toBe(0n);
+    });
+  });
+
+  it("stops paying the old price when the server lowers it", async () => {
+    const server = countingServer({ price: 1_000n });
+    const paid: bigint[] = [];
+    const l402Fetch = createL402Fetch({
+      channels: realChannels(),
+      policy: { maxPricePerCall: 5_000n, totalBudget: 100_000n },
+      fetch: server.fetch,
+      onPayment: ({ amount }) => paid.push(amount),
+    });
+    await l402Fetch("http://server.test/tool");
+    server.price = 10n;
+    for (let i = 0; i < 3; i++) await l402Fetch("http://server.test/tool");
+    expect(paid).toEqual([1_000n, 1_000n, 10n, 10n]); // one call to find out
+    server.price = 50n;
+    expect((await l402Fetch("http://server.test/tool")).status).toBe(200);
+  });
+
+  describe("request bodies", () => {
+    const body = (name: string) => JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name } });
+    const json = { "content-type": "application/json" };
+
+    it.each<[string, () => Parameters<typeof fetch>]>([
+      ["a Request", () => [new Request("http://server.test/mcp", { method: "POST", headers: json, body: body("a") })]],
+      ["a stream", () => ["http://server.test/mcp", { method: "POST", headers: json, body: new Blob([body("a")]).stream(), duplex: "half" } as RequestInit]],
+    ])("sends the body of %s again after paying", async (_name, args) => {
+      const received: string[] = [];
+      const server = countingServer({});
+      const l402Fetch = createL402Fetch({
+        channels: realChannels(),
+        policy: { maxPricePerCall: 1_000n, totalBudget: 10_000n },
+        fetch: async (input, init) => {
+          received.push(await new Request(input, init).text());
+          return server.fetch(input, init);
+        },
+      });
+      expect((await l402Fetch(...args())).status).toBe(200);
+      expect(received).toEqual([body("a"), body("a")]);
+    });
+
+    it("does not reuse the price of one tool for another when the body is not a string", async () => {
+      const prices: Record<string, bigint> = { expensive: 5_000n, cheap: 10n };
+      const server = countingServer({});
+      const paid: bigint[] = [];
+      const l402Fetch = createL402Fetch({
+        channels: realChannels(),
+        policy: { maxPricePerCall: 5_000n, totalBudget: 100_000n },
+        fetch: async (input, init) => {
+          server.price = prices[JSON.parse(await new Request(input, init).text()).params.name]!;
+          return server.fetch(input, init);
+        },
+        onPayment: ({ amount }) => paid.push(amount),
+      });
+      const call = (name: string) => new Request("http://server.test/mcp", { method: "POST", headers: json, body: body(name) });
+      await l402Fetch(call("expensive"));
+      await l402Fetch(call("cheap"));
+      expect(paid).toEqual([5_000n, 10n]);
+    });
+  });
+
+  describe("when the server has not seen the top-up yet", () => {
+    function setup(responses: () => Response, maxTimes: number) {
+      const channels = realChannels();
+      const open = vi.spyOn(channels, "open").mockResolvedValue("0x");
+      vi.spyOn(channels, "snapshot").mockResolvedValue({ deposited: 1_000_000n } as ChannelSnapshot);
+      const baseFetch = vi.fn<typeof fetch>(async () => responses());
+      const l402Fetch = createL402Fetch({
+        channels,
+        policy: { maxPricePerCall: 1_000n, totalBudget: 10_000n },
+        autoTopUp: { amount: 1_000_000n, maxTimes },
+        fetch: baseFetch,
+      });
+      return { channels, open, baseFetch, l402Fetch };
+    }
+    const sentAuthorizations = (baseFetch: ReturnType<typeof setup>["baseFetch"]) =>
+      baseFetch.mock.calls.map(([, init]) => (init!.headers as Headers).get("authorization"));
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["setTimeout"] });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("waits and presents the same voucher, without a second deposit", async () => {
+      const queue = [
+        ...Array.from({ length: 3 }, () => challengeResponse({}, "channel_not_found")), // 1 before and 2 after the top-up
+        new Response("ok"),
+      ];
+      const { channels, open, l402Fetch } = setup(() => queue.shift()!, 3);
+      const pending = l402Fetch("http://server.test/tool");
+      await vi.waitFor(() => vi.advanceTimersByTimeAsync(5_000).then(() => expect(queue).toHaveLength(0)));
+
+      expect((await pending).status).toBe(200);
+      expect(open).toHaveBeenCalledTimes(1);
+      expect(channels.getCumulative(PROVIDER)).toBe(100n);
+    });
+
+    it("gives up instead of depositing again", async () => {
+      const { open, baseFetch, l402Fetch } = setup(() => challengeResponse({}, "channel_not_found"), 3);
+      let response: Response | undefined;
+      void l402Fetch("http://server.test/tool").then((r) => (response = r));
+      await vi.waitFor(() => vi.advanceTimersByTimeAsync(5_000).then(() => expect(response).toBeDefined()));
+
+      expect(response!.status).toBe(402);
+      expect(open).toHaveBeenCalledTimes(1);
+      const [, first, ...retries] = sentAuthorizations(baseFetch);
+      expect(retries).toHaveLength(5);
+      expect(new Set([first, ...retries]).size).toBe(1); // one signature, sent again as it is
+    });
   });
 
   it("does not sign when the server says the channel cannot be paid", async () => {

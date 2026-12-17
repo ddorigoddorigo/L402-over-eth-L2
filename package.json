@@ -14,11 +14,14 @@
   "scripts": {
     "build": "npm run build --workspaces --if-present",
     "typecheck": "tsc -b packages/core packages/server packages/client packages/settler",
-    "test": "npm run test --workspaces --if-present",
+    "test": "npm run test:contracts && vitest run",
     "compile:contracts": "npm run compile -w @l402-el2/contracts",
     "test:contracts": "npm run test -w @l402-el2/contracts",
+    "preexample:server": "npm run build",
     "example:server": "tsx examples/server.ts",
+    "preexample:agent": "npm run build",
     "example:agent": "tsx examples/agent.ts",
+    "preexample:e2e": "npm run build",
     "example:e2e": "tsx examples/e2e.ts"
   },
   "devDependencies": {

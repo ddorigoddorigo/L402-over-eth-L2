@@ -40,7 +40,7 @@ export async function startEvm({ chainId = CHAIN_ID, accountCount = 10 } = {}) {
 
   const provider = await createHardhatNetworkProvider(
     {
-      hardfork: "cancun",
+      hardfork: "prague", // EIP-7702, live on the supported L2s
       chainId,
       networkId: chainId,
       blockGasLimit: 30_000_000n,

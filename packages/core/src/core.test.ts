@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { privateKeyToAccount } from "viem/accounts";
 import { recoverTypedDataAddress } from "viem";
+import * as viemChains from "viem/chains";
 
 import {
   attenuate,
@@ -29,6 +30,7 @@ import {
 import { computeChannelId, voucherTypedData, VOUCHER_TYPES, buildDomain } from "./eip712.js";
 import { formatUnits, parseUnits } from "./units.js";
 import { escrowAbi } from "./abi.js";
+import { getChain } from "./networks.js";
 import type { PaymentRequest } from "./types.js";
 
 const ROOT_KEY = randomBytes(32);
@@ -53,6 +55,21 @@ describe("macaroon", () => {
     const round = decodeMacaroon(encodeMacaroon(m));
     expect(round).toEqual(m);
     expect(verifySignature(ROOT_KEY, round)).toBe(true);
+  });
+
+  it("refuses a root key that is not hex instead of using an empty one", () => {
+    for (const rootKey of ["", "my secret passphrase", "0x" + "ab".repeat(32), "abc"]) {
+      expect(() => mintMacaroon({ rootKey, service: "mcp.test" }), rootKey).toThrow(/rootKey/);
+    }
+    const hex = ROOT_KEY.toString("hex");
+    expect(verifySignature(ROOT_KEY, mintMacaroon({ rootKey: hex, service: "mcp.test" }))).toBe(true);
+  });
+
+  it("fails closed, without throwing, on caveats named like Object.prototype members", () => {
+    for (const key of ["toString", "constructor", "__proto__"]) {
+      const m = mintMacaroon({ rootKey: ROOT_KEY, service: "mcp.test", caveats: [caveat(key, "=", "x")] });
+      expect(verifyMacaroon(ROOT_KEY, m, { tool: "a" }), key).toMatchObject({ ok: false, code: "caveat_failed" });
+    }
   });
 
   it("rejects the removal of a caveat", () => {
@@ -209,7 +226,55 @@ describe("L402 headers", () => {
   });
 });
 
+describe("challenges sharing the header with other schemes", () => {
+  const request: PaymentRequest = {
+    scheme: "l402-el2",
+    version: 1,
+    chainId: CHAIN_ID,
+    escrow: ESCROW,
+    token: TOKEN,
+    tokenSymbol: "cbBTC",
+    tokenDecimals: 8,
+    provider: PROVIDER,
+    amount: "250",
+    validUntil: 2_000_000_000,
+  };
+  const header = buildChallengeHeader(mintMacaroon({ rootKey: ROOT_KEY, service: "mcp.test" }), request);
+
+  it.each([
+    ["before", `Bearer realm="api", ${header}`],
+    ["after", `${header}, Custom macaroon="nope", invoice="nope"`],
+  ])("finds the L402 one when another comes %s", (_position, combined) => {
+    expect(parseChallengeHeader(combined).paymentRequest).toEqual(request);
+  });
+
+  it("still refuses headers without it", () => {
+    expect(() => parseChallengeHeader('Bearer realm="L402 "')).toThrow(/not L402/);
+  });
+});
+
+describe("networks", () => {
+  it("supports every chain the deploy script offers", () => {
+    const script = readFileSync(fileURLToPath(new URL("../../contracts/tools/deploy.mjs", import.meta.url)), "utf8");
+    const names = [...script.matchAll(/chains\.(\w+)/g)].map((match) => match[1]!);
+    expect(names.length).toBeGreaterThan(0);
+    for (const name of names) {
+      const { id } = (viemChains as unknown as Record<string, { id: number }>)[name]!;
+      expect(getChain(id).id, name).toBe(id);
+    }
+  });
+});
+
 describe("proof validation", () => {
+  it("refuses amounts that do not fit in a uint256", () => {
+    const encode = (cumulativeAmount: string) =>
+      Buffer.from(
+        JSON.stringify({ type: "voucher", channelId: `0x${"ab".repeat(32)}`, cumulativeAmount, nonce: 1, validUntil: 1, signature: "0x00" }),
+      ).toString("base64url");
+    expect(() => decodeProof(encode((2n ** 256n).toString()))).toThrow(/cumulativeAmount/);
+    expect(decodeProof(encode((2n ** 256n - 1n).toString())).type).toBe("voucher");
+  });
+
   const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
   const valid = {
     type: "voucher",

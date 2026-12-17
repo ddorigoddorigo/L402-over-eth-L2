@@ -105,7 +105,8 @@ The session key signs vouchers instead of the payer, but the contract rejects an
 ### 2.5 ERC-4337, ERC-1271, ERC-2612, ERC-3009
 
 - **ERC-4337** (account abstraction): the payer can be a *smart account*. Concrete benefit: `approve` + `openChannel` in a single atomic operation.
-- **ERC-1271**: smart accounts have no key of their own; the contract verifies their signatures by calling `isValidSignature` on the account. The code uses OpenZeppelin's `SignatureChecker`, which handles both EOAs and smart accounts.
+- **ERC-1271**: smart accounts have no key of their own; the contract verifies their signatures by calling `isValidSignature` on the account. The contract always tries ECDSA first and ERC-1271 only afterwards, even if the signer has code. The server accepts ERC-1271 signatures only when enabled (`acceptErc1271Signatures`), because they are revocable.
+- **EIP-7702**: a regular wallet (EOA) can assign code to its own address at any time. That is why the presence of code cannot decide how a signature already given is verified.
 - **ERC-2612** (`permit`) and **ERC-3009** (`receiveWithAuthorization`): allow depositing with a signature instead of `approve` + a transaction.
 
 ---
@@ -205,7 +206,7 @@ an old 700 voucher → rejected (700 ≤ 1000)
 a new 1200 voucher → pays 200
 ```
 
-Why the floor includes `refunded`: if it only counted `claimed`, a voucher signed before the withdrawal and never settled could be settled afterwards, **with the money of the new deposit**. With refunds included in the floor, a withdrawal "closes the books": every voucher signed before it becomes worthless. The client takes this into account by reading `cumulativeFloor` (via `ChannelManager.syncCumulative`) and signing from there upwards.
+Why the floor includes `refunded`: if it only counted `claimed`, a voucher signed before the withdrawal and never settled could be settled afterwards, **with the money of the new deposit**. With refunds included in the floor, a withdrawal "closes the books": every voucher that could be settled before it becomes worthless. (The exception is a voucher signed for more than everything deposited until then: it was not settleable, and becomes so if later deposits cover it. The client's counter takes it into account.) The client takes this into account by reading `cumulativeFloor` (via `ChannelManager.syncCumulative`) and signing from there upwards.
 
 ### 4.3 Opening and topping up
 
@@ -213,6 +214,8 @@ Why the floor includes `refunded`: if it only counted `claimed`, a voucher signe
 - `openChannelWithPermit(...)`: same as above, but first runs `permit` (ERC-2612). The `permit` is inside a `try`: if someone already consumed it (harmless front-running), the deposit goes ahead anyway.
 - `openChannelWithAuthorization(...)`: uses `receiveWithAuthorization` (ERC-3009). A relayer can submit it on behalf of the payer. The ERC-3009 nonce must be `computeAuthNonce(payer, provider, token, amount, duration, validBefore)`: this way whoever intercepts the signature cannot use it to open a channel towards a different provider.
 - `topUp(channelId, amount, newExpiry)`: adds funds and possibly extends the expiry.
+
+Every path compares the escrow's balance before and after the transfer and reverts with `DepositNotReceived` if it did not grow by `amount`. All the channels of a token share one balance, so a deposit credited but never received would be paid out with other users' money. Tokens that take a fee on transfer are therefore not supported.
 
 The duration must be between `MIN_CHANNEL_DURATION` (1 hour) and `MAX_CHANNEL_DURATION` (365 days). Any new deposit **cancels a pending close** (`_cancelPendingClose`): if the payer puts money back in, it wants to keep using the channel.
 
@@ -229,10 +232,10 @@ Checks performed by `_settle`, in order:
 1. the voucher has not expired (`validUntil >= block.timestamp`);
 2. the amount is above the floor;
 3. if signed by a session key: the delegation is active, not expired, and the amount is within the cap;
-4. the signature (ECDSA or ERC-1271) on the EIP-712 digest is valid;
+4. the signature on the EIP-712 digest is valid: ECDSA first, otherwise ERC-1271;
 5. the delta is covered by the deposit.
 
-If a **protocol fee** is configured (`protocolFeeBps`, at most 5%), it is withheld from the delta and sent to `feeRecipient`.
+If a **protocol fee** is configured (`protocolFeeBps`, at most 5%), it is withheld from the delta and sent to `feeRecipient`. If the token refuses that transfer (e.g. the recipient is on its blocklist) the provider gets the fee: otherwise the owner could block every settlement.
 
 ### 4.5 Delegations (session keys)
 
@@ -384,6 +387,7 @@ Optional parameters and defaults:
 | `voucherTtl` | 86400 s | Suggested voucher expiry (`validUntil` in the payment request) |
 | `minVoucherTimeLeft` | 7200 s | Minimum remaining lifetime of a voucher for it to be accepted |
 | `minChannelTimeLeft` | 7200 s | Minimum remaining lifetime of the channel and of the session key |
+| `acceptErc1271Signatures` | `false` | Also accept vouchers signed by smart accounts through ERC-1271 (revocable: trusted payers only) |
 | `macaroonMaxCumulative` | 1000 × highest price | How much a single macaroon can "spend" beyond the current amount |
 | `minDeposit` | 1000 × highest price | Deposit suggested to the client |
 | `chainCacheTtlMs` | 15000 ms | Lifetime of the on-chain read cache |
@@ -417,10 +421,10 @@ Two important details:
     macaroon not revoked ......................... revoked
  3. voucher on the right channel ................. invalid_proof
     validUntil ≥ now + minVoucherTimeLeft ........ voucher_expired
- 4. if there is a session key: delegation ........ delegation_invalid
+ 4. signature not in ERC-6492 format ............. invalid_signature
+    canonical ECDSA (or ERC-1271 if enabled) ..... invalid_signature
+ 5. if there is a session key: delegation ........ delegation_invalid
     active, still valid for minChannelTimeLeft, within the cap
- 5. signature not in ERC-6492 format ............. invalid_signature
-    valid EIP-712 signature (EOA or ERC-1271) .... invalid_signature
  6. channel exists ................................ channel_not_found
     does not close within minChannelTimeLeft ...... channel_closing
     amount ≤ deposited ............................ insufficient_deposit
@@ -432,7 +436,9 @@ Notes on the steps:
 
 - **Bound by the server**: the `channelId` in the macaroon identifier (which is part of the HMAC root and therefore cannot be added later) must match the channel of the `payer` caveat. A macaroon issued without `X-L402-Payer` has neither a payer nor a spending cap; without this check its holder could "bind" it themselves by appending a `payer` caveat, skipping the server's `max_cumulative` cap.
 - **Revocation** is checked after the HMAC signature: a forged macaroon never reaches the store.
-- **ERC-6492** is the format viem uses to sign for smart accounts that are not deployed yet. viem can verify it off-chain, but the contract (ERC-1271) cannot: such a voucher could never be settled.
+- **ERC-6492** is the format viem uses to sign for smart accounts that are not deployed yet. viem can verify it off-chain, but the contract cannot: such a voucher could never be settled.
+- The **signature rules** are the same as the contract's. The server does not use viem's `verifyTypedData`, which is more lenient: for example it accepts `v` = 0/1 or a high `s`, which the contract rejects.
+- The **signature comes before the delegation**, which needs an RPC read: junk requests naming random session keys cost no RPC calls. (ERC-1271 signatures, if enabled, are checked after it.)
 - "Does not close within" considers both `expiry` and, if there is a close request, `closeRequestedAt + 24h`.
 
 If a check fails, the result contains a **new challenge**, ready to use: the middleware sends it back to the client, which re-aligns on its own.
@@ -443,6 +449,10 @@ If everything passes, the result contains `payer`, `channelId`, `price`, `cumula
 
 Reads `getChannel` and `delegations` from the contract with a **short-TTL cache** (15 s) and de-duplicates concurrent reads. The cache has a **size limit** (10,000 entries per kind, evicting the oldest), because channel ids come from requests and an unbounded cache would let anyone grow the server's memory. `peekChannel` returns the last known state without any RPC call: that is what challenges use. It is a deliberate trade-off: verifying a call must stay under ~10 ms. The risk (accepting a voucher a few seconds after an on-chain change) is covered by the fact that everything the payer can do against the provider only takes effect after 24 hours.
 
+The opposite case needs care: before **refusing** a payer because of the cached channel state, the gatekeeper reads it again if it is older than 1 second. Otherwise whoever has just opened or topped up a channel would be refused until the TTL expires.
+
+Read errors are replaced by a generic one: viem's messages contain the RPC URL, often with an API key in it. The original is in `cause`, for the logs.
+
 ### 6.5 Voucher stores (`store/`)
 
 The `VoucherStore` interface:
@@ -450,32 +460,35 @@ The `VoucherStore` interface:
 | Method | Use |
 |---|---|
 | `get(channelId)` | Latest accepted voucher |
-| `advance(voucher, minCumulative)` | Accepts the voucher **only if** it is ≥ `minCumulative` and strictly greater than the current one. **Atomic per channel** |
+| `advance(voucher, minCumulative, minIncrement)` | Accepts the voucher **only if** it is ≥ `minCumulative` and exceeds the current one by at least `minIncrement` (the price of the call). **Atomic per channel** |
 | `listPending(limit)` | Vouchers with an amount not yet settled (for the settler) |
 | `markSettled(channelId, amount)` | Records an on-chain settlement |
 | `getSettled(channelId)` | How much has already been settled |
 | `revoke` / `isRevoked` | Macaroon revocation |
 
-Why `advance` must be atomic: without it, a client could send 10 parallel requests with the same voucher; all of them would read the same "latest voucher" and pass, and the client would pay for a single call.
+Why `advance` must be atomic: without it, a client could send 10 parallel requests with the same voucher; all of them would read the same "latest voucher" and pass, and the client would pay for a single call. The price is part of the atomic check for the same reason: checking only that amounts grow lets 10 parallel vouchers, each 1 satoshi above the previous one, through for the price of one. **If you write your own store, honour `minIncrement`.**
 
 - **`MemoryVoucherStore`**: a promise chain per channel serializes the `advance` calls. Fine for development and tests; everything is lost on restart and the settler (a separate process) cannot see it.
-- **`RedisVoucherStore`**: `advance` and `markSettled` are **Lua scripts**, executed atomically by Redis. Amounts are uint256 and Lua uses 64-bit doubles, so the scripts compare digit strings left-padded with zeros to 78 characters (for equal lengths, alphabetical order = numeric order).
+- **`RedisVoucherStore`**: `advance` and `markSettled` are **Lua scripts**, executed atomically by Redis. Amounts are uint256 and Lua uses 64-bit doubles, so the scripts compare digit strings left-padded with zeros to 78 characters (for equal lengths, alphabetical order = numeric order) and add the price digit by digit.
 
-Redis keys (with a configurable prefix, default `l402`):
+Redis keys. `<scope>` is `l402:<chainId>:<escrow>`: the prefix (configurable, default `l402`) plus the escrow passed as third argument, `new RedisVoucherStore(redis, "l402", { chainId, escrow })`. **Always pass it**: a channel id does not depend on the escrow, so after deploying a new one the server would count from the vouchers of the old one.
 
 ```
-l402:voucher:<channelId>   latest voucher (JSON with a "padded" field)
-l402:settled:<channelId>   settled amount (zero-padded string)
-l402:pending               set of channels with something to settle
-l402:revoked:<tokenId>     revoked macaroons (with a TTL)
+<scope>:voucher:<channelId>   latest voucher (JSON with a "padded" field)
+<scope>:settled:<channelId>   settled amount (zero-padded string)
+<scope>:pending               set of channels with something to settle
+<scope>:revoked:<tokenId>     revoked macaroons (with a TTL)
 ```
+
+Versions before the fifth review round had no scope. The settler warns if it finds vouchers under the old keys: settle them once with `REDIS_LEGACY_KEYS=1 npx l402-settler once` and the `ESCROW_ADDRESS` they were signed for.
 
 ### 6.6 The HTTP middleware (`http.ts`)
 
 ```ts
-app.use("/api", l402Middleware(gatekeeper, { resourceOf: (req) => req.path }));
+app.use("/api", l402Middleware(gatekeeper)); // prices: { "/api/search": 250n } or { "/search": 250n }
 ```
 
+- the resource is the path. All the spellings Express sends to the same handler (`/api/search/`, `/API/search`, percent-encoding, `//`) get the price of the listed one, and under a mount point the price list may use the full path or the relative one. `resourceOf` replaces the default, e.g. to price by route name;
 - resources priced at 0 pass without payment;
 - on error it answers with the status from `statusFor(code)` (402, 401 or 429), the `WWW-Authenticate` header and a JSON `{ error, message, payment }`;
 - on success it sets `req.l402` and the `X-L402-Channel-Balance` and `X-L402-Next-Cumulative` headers.
@@ -491,9 +504,12 @@ app.use("/api", l402Middleware(gatekeeper, { resourceOf: (req) => req.path }));
 The middleware looks **inside** the JSON-RPC message:
 
 - only `tools/call`, `resources/read` and `prompts/get` are paid (allowlist); `initialize`, `tools/list`, notifications and pings are free;
-- the resource name is the tool name (or the resource URI);
+- the resource name is the tool name (or the resource URI, normalized like the MCP SDK does: `DOCS://a` and `docs://a` have the same price);
 - a JSON-RPC batch may contain **at most one** paid call, otherwise the answer is 400;
-- errors travel as JSON-RPC with `code: -32402` and the details in `error.data.l402`.
+- errors travel as JSON-RPC with `code: -32402` and the details in `error.data.l402`;
+- whatever the transport would refuse (unknown session, `Accept`, protocol version, malformed message, notification) is refused **before** the payment: it would be a voucher spent on a call that is never executed.
+
+If you mount `mcpL402Middleware` in your own app, check the session before it, as `createMcpL402App` does.
 
 Session handling: a new session is created only by an `initialize` request; an unknown `mcp-session-id` gets 404 (as the MCP specification requires) instead of creating a new transport. Requests whose `Content-Type` is not `application/json` are rejected with 415 before reaching the payment middleware, which could not read their content otherwise.
 
@@ -519,7 +535,7 @@ interface L402Wallet {
 | Function | When to use it |
 |---|---|
 | `createEoaWallet` | Classic private key. Several calls = several transactions in sequence; stops at the first one that fails |
-| `createSmartAccountWallet` | Any compatible ERC-4337 client; calls go into a single atomic UserOperation |
+| `createSmartAccountWallet` | Any compatible ERC-4337 client; calls go into a single atomic UserOperation. Vouchers it signs directly are ERC-1271 and servers refuse them by default: use it as the `owner` of `createSessionKeyWallet` |
 | `createBaseSmartAccountWallet` | Ready-to-use Coinbase Smart Wallet, with a bundler and an optional paymaster |
 | `createSessionKeyWallet` | Wraps an owner wallet: signs with a throwaway key; `authorize()` and `revoke()` register/revoke the delegation |
 
@@ -543,7 +559,9 @@ The **liability model**: the provider can always settle the highest voucher ever
 - **reserves** the amount synchronously, *before* awaiting the signature: this way two concurrent calls never count the same increment twice;
 - if the server asks for an amount ≤ the highest already signed, it signs without complaint (increment 0: it costs nothing extra). This happens when a previous voucher was rejected, or with parallel calls.
 
-`syncCumulative(provider)` aligns the counter with the on-chain `cumulativeFloor` (useful after a restart).
+`syncCumulative(provider)` aligns the counter with the on-chain `cumulativeFloor`. `createL402Fetch` calls it when the server counts from an amount the client cannot explain (an old settlement, a refund).
+
+`getSpent(provider)` is how much the vouchers signed here added to the debt. Budgets are compared with this number and not with `getCumulative`, which also rises when the client learns about older vouchers.
 
 `topUp(provider, amount)` tops up the channel, running an `approve` first if the allowance is not enough (as `open` does).
 
@@ -580,11 +598,13 @@ request ──► do I already have macaroon and price for this resource?
           resend (up to 3 attempts) ──► 200: cache macaroon and price
 ```
 
+After a top-up the server may not see the deposit yet (RPC node lagging, cached state). If it still answers "needs funds" while the channel, on-chain, covers the voucher, the client waits and sends **the same voucher** again (up to 5 times, about 15 seconds overall): no new signature and no second deposit.
+
 The `SpendingPolicy`:
 
 | Field | Effect |
 |---|---|
-| `maxPricePerCall` | Cap on the advertised price and on the real increment of one call |
+| `maxPricePerCall` | Cap on the advertised price and on the real increment of one call, all attempts included. With many parallel calls keep it at a few times the price: vouchers that arrive out of order have to be signed again |
 | `totalBudget` | Cap on the session's spending (computed on increments, not on prices) |
 | `allowedProviders` | Pay only these providers |
 | `allowedEscrows` | Accept only these escrows |
@@ -594,7 +614,7 @@ The errors "a signature cannot fix" are `insufficient_deposit`, `channel_not_fou
 
 In addition, the client always refuses a challenge that asks for a different chain, escrow or token than the `ChannelManager`'s (the signed voucher would be unusable), and runs all these checks **before** any automatic top-up, so a malicious server cannot make the agent deposit funds towards a provider that is not allowed.
 
-The credentials cache is **per resource**, not just per URL: on MCP every call goes to `POST /mcp`, and using the price of one tool for another would sign wrong vouchers. The cached macaroon is dropped 30 seconds before the expiry read from its caveats.
+The credentials cache is **per resource**, not just per URL: on MCP every call goes to `POST /mcp`, and using the price of one tool for another would sign wrong vouchers. The cached macaroon is dropped 30 seconds before the expiry read from its caveats. A lower price never causes a 402, so the client learns it from the `X-L402-Next-Cumulative` header of the previous answer.
 
 ### 7.4 The MCP client (`mcp.ts`)
 
@@ -620,13 +640,17 @@ For each voucher:
 1. reads the channel's on-chain state (if the read fails, that voucher is skipped with `read_failed` and retried on the next run, without stopping the rest);
 2. if the amount is ≤ the on-chain floor, the voucher was already settled (or voided by a refund): it is marked as settled and removed from the pending set;
 3. computes the settlement **deadline**: the earliest among the voucher expiry, the channel expiry, the end of the window of a close request, and the session key expiry;
-4. if the deadline has passed, it is skipped (`deadline_passed`);
+4. if the voucher or the session key has expired, the escrow refuses it: it is reported as `deadline_passed` and, an hour after the voucher's own expiry, forgotten. If only the channel deadline has passed it is still collected, as long as the payer has not withdrawn;
 5. it is **urgent** if the deadline is within `expiryBuffer` (default 5400 s);
 6. if the amount is below `minSettleAmount` and it is not urgent, it is skipped (`below_threshold`).
 
-The selected vouchers are sorted by deadline (most urgent first) and cut to `batchSize`.
+The selected vouchers are sorted by deadline (most urgent first). `plan()` returns the first `batchSize` of them, and how many are left in `deferred`.
 
-### 8.2 Execution (`settle()`)
+### 8.2 Execution (`settleAll()` and `settle()`)
+
+`settleAll()` settles everything that is due, one `settleBatch` transaction every `batchSize` channels. A failing batch does not stop the others. It returns the transactions sent (`batches`) and the vouchers that could not be settled or examined, with the reason (`failures`).
+
+`settle()` executes a single batch, and throws `SettlementFailed` if there was something to settle but nothing could be. For each batch:
 
 1. simulates `settleBatch`;
 2. if the simulation fails (a single invalid voucher would make the whole batch fail), simulates **each voucher on its own** and drops the ones that would fail, reporting them in `dropped`;
@@ -635,18 +659,18 @@ The selected vouchers are sorted by deadline (most urgent first) and cut to `bat
 
 `settleIndividually()` does the same with one transaction per channel (more expensive, but it isolates every error).
 
-`startSettlerLoop(settler, intervalMs)` runs `settle()` at regular intervals, never overlapping two runs.
+`startSettlerLoop(settler, intervalMs)` runs `settleAll()` at regular intervals, never overlapping two runs, and logs every failure.
 
 ### 8.3 The CLI
 
 ```bash
 npm run build
 npx l402-settler plan   # what it would collect, without sending anything
-npx l402-settler once   # one settlement and exit
+npx l402-settler once   # settles everything that is due and exits (status 1 if something failed)
 npx l402-settler loop   # keeps running (SIGINT/SIGTERM to stop it)
 ```
 
-It reads its configuration from environment variables and automatically loads the `.env` file of the current folder.
+It reads its configuration from environment variables and automatically loads the `.env` file of the current folder. Numbers must be whole: `SETTLE_INTERVAL_MS=1h` is an error, not a settler that silently never settles.
 
 ---
 
@@ -729,6 +753,7 @@ With the defaults (24h vouchers, 2h margins, 1.5h buffer, settler every hour) ev
 | `PROVIDER_PRIVATE_KEY` | server, settler | The wallet that collects: in production, in a KMS/HSM |
 | `MACAROON_ROOT_KEY` | server | `openssl rand -hex 32`; rotating it invalidates every macaroon |
 | `REDIS_URL`, `REDIS_PREFIX` | server, settler | Mandatory in production: the settler must see the server's vouchers |
+| `REDIS_LEGACY_KEYS` | settler | `1` to settle once the vouchers stored before the keys included the escrow (§6.5) |
 | `MIN_SETTLE_AMOUNT`, `SETTLE_BATCH_SIZE`, `SETTLE_INTERVAL_MS`, `SETTLE_EXPIRY_BUFFER` | settler | See §10 |
 | `MCP_SERVER_URL`, `AGENT_PRIVATE_KEY`, `BUNDLER_URL`, `DAILY_CAP`, `MAX_PRICE_PER_CALL` | agent | Without `BUNDLER_URL` the agent uses an EOA |
 | `DEPLOYER_PRIVATE_KEY`, `ESCROW_OWNER`, `FEE_RECIPIENT`, `PROTOCOL_FEE_BPS`, `CHAIN` | deployment | Empty or `0x` = default value |
@@ -754,10 +779,10 @@ Prices are in base units. With cbBTC (8 decimals) and BTC at $100,000, 1 sat ≈
 
 | Command | What it covers |
 |---|---|
-| `npm run test:contracts` | 21 contract tests on a real in-process EVM (EDR): opening, settlement, monotonicity, deposit, signatures, session keys (cap, delayed revocation, no narrowing), off-chain signed delegations and nonce invalidation, ERC-1271, batches, unilateral close, reopening after a withdrawal, fees, ERC-3009, pause |
-| `npx vitest run` | 81 TypeScript tests: macaroons and headers (including proof validation), consistency between the TypeScript ABI and the compiled contract, Gatekeeper with attack scenarios, stores, MCP middleware, client (concurrency, budget, malicious servers, resuming after a restart), settler |
-| `REDIS_URL=redis://… npx vitest run` | In addition, 6 Redis store tests on a real Redis |
-| `forge test` | 18 Solidity tests, including a fuzz test (needs `forge-std`, see README) |
+| `npm run test:contracts` | 26 contract tests on a real in-process EVM (EDR): opening, settlement, monotonicity, deposit, signatures, session keys (cap, delayed revocation, no narrowing), off-chain signed delegations and nonce invalidation, ERC-1271, EIP-7702, batches, unilateral close, reopening after a withdrawal, fees, ERC-3009, deposits that never arrive, pause |
+| `npx vitest run` | 133 TypeScript tests, run on the sources (no build needed): macaroons and headers (including proof validation), consistency between the TypeScript ABI and the compiled contract, Gatekeeper with attack scenarios, stores, price list, HTTP and MCP middlewares, client (concurrency, budget, malicious servers, resuming after a restart), settler |
+| `REDIS_URL=redis://… npx vitest run` | In addition, 8 Redis store tests on a real Redis |
+| `forge test` | 20 Solidity tests, including a fuzz test (needs `forge-std`, see README) |
 | `npm run example:e2e` | Full integration: contracts, MCP server, agent with a session key, payments, agent restart, settler |
 | `npm run typecheck` | Type checking of every package |
 
@@ -774,13 +799,13 @@ Prices are in base units. With cbBTC (8 decimals) and BTC at $100,000, 1 sat ≈
 - A third party that intercepts a voucher cannot use it: only the channel's provider can settle.
 - No replay across different chains or escrows (EIP-712 domain).
 - A compromised session key costs at most its cap per channel.
-- A payer cannot make vouchers already handed out unsettleable in less than 24 hours (close, revocation, narrowing of the delegation), except by letting the channel reach its natural expiry, which the server and the settler watch.
-- Concurrent requests with the same voucher do not get through (atomic store).
+- A payer cannot make vouchers already handed out unsettleable in less than 24 hours (close, revocation, narrowing of the delegation), except by letting the channel reach its natural expiry, which the server and the settler watch. This holds for ECDSA vouchers, even if the signer later delegates with EIP-7702; it does **not** hold for ERC-1271 ones.
+- Concurrent requests with the same voucher, or with vouchers that do not each pay the full price, do not get through (atomic store).
 
 ### Known limits
 
 - **No audit.** The contract is tested but has not been reviewed by third parties. Do not use it with real funds without an audit.
-- **ERC-1271 signatures are revocable.** A smart account can change its signature logic after signing; the contract checks the signature at settlement time. With smart-account payers it is worth settling more often.
+- **ERC-1271 signatures are revocable.** A smart account can change its signature logic after signing; the contract checks the signature at settlement time, so the payer can use the service and then withdraw the deposit. That is why the server refuses them unless `acceptErc1271Signatures: true`: enable it only with trusted payers, and settle often.
 - **Slower emergency revocation.** The 24-hour delay on revocation protects the honest provider, but it means a stolen session key stays usable for a day (always within its cap, and only by a provider that knows it).
 - **Session key cap per channel.** It is compared with each channel's cumulative amount, not with the key's total spending.
 - **First-party caveats only.** The third-party caveats of the macaroon standard are not implemented.
@@ -876,6 +901,53 @@ Prices are in base units. With cbBTC (8 decimals) and BTC at $100,000, 1 sat ≈
 | R13 | The MCP server relied on the SDK to reject non-JSON bodies, which the payment middleware cannot read | No bypass found (the SDK answers 415), but the protection depended on an internal detail | Explicit 415 before the middleware |
 
 Checked and not changed: the `Deploy.s.sol` script with the `0x` placeholder of `.env.example` already works (Foundry uses the default value when it cannot read the address).
+
+### Third round: external report
+
+X1 was reported privately by an external researcher; X2 and X3 came up while verifying the report.
+
+| # | Problem | Effect | Fix |
+|---|---|---|---|
+| X1 | The contract used `SignatureChecker.isValidSignatureNow`, which skips ECDSA when the signer has code. With EIP-7702 any EOA can have some | The payer (or the session key) could use the service, delegate its account to code that rejects every signature and withdraw the deposit after 24 hours | `_isValidVoucherSignature`: ECDSA always first, ERC-1271 only as a fallback. Requires redeploying the escrow |
+| X2 | The server verified signatures with viem's `verifyTypedData`, more lenient than the contract (`v` = 0/1, high `s`, ECDSA fallback for accounts with code) | Vouchers accepted but not settleable: free service | The server applies the same rules as the contract |
+| X3 | The server accepted ERC-1271 signatures by default, revocable by nature | A smart account could achieve the same result as X1 | Refused, unless `acceptErc1271Signatures: true` |
+
+### Fourth round
+
+| # | Problem | Effect | Fix |
+|---|---|---|---|
+| Q1 | `advance` was atomic but only checked that amounts grow; the price was checked earlier, against a voucher that could already be outdated | N parallel requests with vouchers 1 satoshi apart paid for a single call (reproduced over HTTP with Redis: 399 calls for the price of 22) | The store checks the price too, atomically (`minIncrement`) |
+| Q2 | A malformed JSON-RPC body (`[null]`, `"method": "__proto__"`) raised an exception in an async handler, whose rejection Express 4 does not handle | One unauthenticated request stopped the server process | Non-object messages ignored, own keys only, rejections forwarded to the error handler |
+| Q3 | The escrow credited deposits without checking that the tokens arrived | With a WETH9-style token, whose fallback accepts any call, `openChannelWithAuthorization` credited a deposit out of nothing, to be settled with other users' funds | Balance check on every deposit (`DepositNotReceived`). Requires redeploying the escrow |
+| Q4 | Prices were looked up by the exact path or URI | `/api/premium/`, `/API/premium` or `DOCS://…` reached the same handler at the default price (free, if 0) | Equivalent spellings have the same price |
+| Q5 | The server kept refusing for up to 15 s a payer that had just opened its channel, and the client did not wait | Automatic top-up deposited the funds but the call failed; with `maxTimes` > 1 it deposited again | Cached state read again before a refusal; the client waits and presents the same voucher |
+| Q6 | No lockfile, and the types of `networks.ts` depended on viem's internal files | `npm run build` failed on a fresh install (TS2742) | Explicit `Chain` types, `package-lock.json` in the repository |
+
+### Fifth round
+
+| # | Problem | Effect | Fix |
+|---|---|---|---|
+| V1 | The server's error pages showed the stack trace outside production, and viem's errors contain the RPC URL | With the RPC node down or rate-limited, any client could read its API key | Generic error, details only in `cause`; JSON-RPC errors from `createMcpL402App` |
+| V2 | `npx l402-settler` was not linked after `npm install`, because `dist/` did not exist yet | npx looked for a package of that name on the public registry, with `PROVIDER_PRIVATE_KEY` in the environment | Launcher committed in `bin/` |
+| V3 | Examples and tests needed a build the README did not mention | The quick start and `npx vitest run` failed on a fresh clone | Examples build first; tests run on the sources |
+| V4 | The payment was taken before checking session, `Accept`, protocol version and message format | Voucher spent on a call the transport then refused, e.g. after a server restart | Those checks come first |
+| V5 | Session spending was computed from the cumulative counter, which also rises for old vouchers and refunds | Parallel calls after a restart stretched `totalBudget` (101,000 spent out of 1,000); a refund exhausted it | `getSpent`: only what was signed here counts |
+| V6 | `maxPricePerCall` was checked on each signature | A hostile server could get 3 or 4 times the limit with one call | Checked on the sum of the call |
+| V7 | A cached price was paid until the macaroon expired even after the server lowered it | Up to an hour at the old price | The client reads the price from `X-L402-Next-Cumulative` |
+| V8 | Nothing re-synchronized the client if the last voucher had expired | An agent restarted after a day refused every payment | `syncCumulative` when the server's amount is not explained by a voucher |
+| V9 | `Request` objects and streams were read once; binary bodies did not identify the tool | `TypeError` after signing; the price of one tool used for another | Bodies cloned or buffered, and always inspected if JSON |
+| V10 | The settler treated the channel deadline as final | Vouchers the escrow would still have paid were abandoned | Only the voucher's and the session key's expiry are final |
+| V11 | With the RPC down, a wrong key or every voucher failing, the settler said "Nothing to settle" | Vouchers could expire without anyone noticing | `SettlementFailed`, `failures`, exit status 1 |
+| V12 | One batch per run | At most 50 channels an hour with the defaults; the others could expire | `settleAll` |
+| V13 | `Number("1h")` and similar were accepted as settings | Settler that never settles, or runs without pause | Only whole numbers, checked in the library too |
+| V14 | Redis keys did not include the escrow | After a redeploy the server asked for the old amounts on top of the price | Scope in the keys |
+| V15 | If the token refused the transfer to `feeRecipient`, every settlement reverted | The owner could freeze settlements, against what the contract promises | The provider gets the fee. Requires redeploying the escrow |
+| V16 | Delegations were read from the chain before checking the signature | One RPC call per junk request | Signature first |
+| V17 | A caveat named `toString`, or an amount above uint256, raised an exception | Error 500 instead of a refusal | Own keys only; amounts validated |
+| V18 | A root key given as a non-hex string became an empty key | Macaroons anyone could forge (only when using `core` directly: the gatekeeper checks the length) | Error |
+| V19 | The resource name was copied in full into the challenge header, twice | Long paths or URIs could not be paid: the client refused the headers | Description cut to 200 characters |
+| V20 | `deploy.mjs` offered Arbitrum Sepolia and Optimism Sepolia, unknown to the other packages, and did not read `.env` | Escrow deployed, then "Unsupported chain" | Chains added; `.env` loaded |
+| V21 | Challenges sharing `WWW-Authenticate` with other schemes were not recognized; in a batch the error had the id of the first message | No payment behind some proxies; errors attributed to the wrong call | Header searched for the L402 challenge; id of the paid call |
 
 ---
 

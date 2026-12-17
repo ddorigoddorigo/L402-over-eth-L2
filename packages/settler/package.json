@@ -11,17 +11,21 @@
       "default": "./dist/index.js"
     }
   },
-  "files": ["dist"],
+  "files": [
+    "bin",
+    "dist"
+  ],
   "bin": {
-    "l402-settler": "./dist/cli.js"
+    "l402-settler": "./bin/l402-settler.js"
   },
   "scripts": {
     "build": "tsc -b",
-    "test": "vitest run"
+    "test": "vitest run --root ../.. packages/settler/"
   },
   "dependencies": {
     "@l402-el2/core": "*",
     "@l402-el2/server": "*",
+    "ioredis": "^5.11.1",
     "viem": "^2.21.55"
   },
   "devDependencies": {

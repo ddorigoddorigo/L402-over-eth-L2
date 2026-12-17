@@ -51,18 +51,18 @@ You will see the contracts deployed on an in-process EVM, a paid MCP server star
 ## Tests
 
 ```bash
-npm run test:contracts   # 21 escrow tests on a real EVM (in-process EDR)
-npx vitest run           # 81 tests: core, gatekeeper (incl. attack scenarios), stores, MCP, client, settler
+npm run test:contracts   # 26 escrow tests on a real EVM (in-process EDR)
+npx vitest run           # 133 tests: core, gatekeeper (incl. attack scenarios), prices, stores, MCP, client, settler
 npm run example:e2e      # full integration
 ```
 
-The 6 Redis store tests run only when a Redis server is reachable:
+The 8 Redis store tests run only when a Redis server is reachable:
 
 ```bash
 REDIS_URL=redis://127.0.0.1:6379 npx vitest run
 ```
 
-With Foundry installed, the Solidity suite (18 tests, including a fuzz test) runs too. `remappings.txt` expects `forge-std` in `node_modules`:
+With Foundry installed, the Solidity suite (20 tests, including a fuzz test) runs too. `remappings.txt` expects `forge-std` in `node_modules`:
 
 ```bash
 npm i --no-save forge-std@github:foundry-rs/forge-std
@@ -95,7 +95,7 @@ Voucher(bytes32 channelId, uint256 cumulativeAmount, uint64 nonce, uint64 validU
 
 `channelId` is `keccak256(abi.encode(payer, provider, token))`: the client computes it offline, without a single RPC call.
 
-The cumulative counter of a channel starts at `claimed + refunded` (exposed as `cumulativeFloor(channelId)`). Refunds raise it too, so **every voucher signed before a withdrawal dies with it**, even if the same channel is later reopened.
+The cumulative counter of a channel starts at `claimed + refunded` (exposed as `cumulativeFloor(channelId)`). Refunds raise it too, so **every voucher that was settleable before a withdrawal dies with it**, even if the same channel is later reopened.
 
 ### The headers
 
@@ -203,12 +203,12 @@ const app = createMcpL402App({
 
 ### 3. Settler
 
-The settler must share the voucher store with the server (Redis), since it runs as a separate process.
+The settler must share the voucher store with the server (Redis), since it runs as a separate process. The keys include chain and escrow, so after deploying a new escrow both can keep the same `REDIS_PREFIX`.
 
 ```bash
 npm run build                # builds the packages (the CLI runs from dist/)
 npx l402-settler plan        # what it would collect, without sending anything
-npx l402-settler once        # one settlement and exit
+npx l402-settler once        # settles everything that is due and exits (status 1 on failures)
 npx l402-settler loop        # keeps running and settles at intervals
 ```
 
@@ -233,23 +233,27 @@ await client.callTool({ name: "search_web", arguments: { query: "…" } });
 ## Security choices
 
 - **Macaroons are bound by the server.** A macaroon is only accepted if the server itself bound it to the payer's channel when minting it (the channel id is part of the HMAC root): a holder cannot bind an unbound macaroon by appending a `payer` caveat.
-- **Only settleable signatures.** ERC-6492 signatures (smart accounts not deployed yet) are refused: viem can verify them off-chain, but the escrow cannot.
-- **No RPC on unauthenticated paths.** Challenges never read the chain, and the on-chain cache is bounded, so random `X-L402-Payer` headers cannot turn the server into an RPC amplifier.
+- **Only settleable signatures.** The server applies the same signature rules as the escrow, not viem's more lenient ones: ERC-6492 signatures (smart accounts not deployed yet) and non-canonical ECDSA (`v` = 0/1, high `s`) are refused, because they could never be settled.
+- **ECDSA vouchers cannot be revoked.** The escrow always tries ECDSA first, even if the signer has code. Otherwise a payer could use the service, delegate its EOA with EIP-7702 to code that rejects every signature, and withdraw the deposit.
+- **No RPC on unauthenticated paths.** Challenges never read the chain, and the on-chain cache is bounded, so random `X-L402-Payer` headers cannot turn the server into an RPC amplifier. The same goes for vouchers nobody signed. RPC errors never reach the client: they contain the RPC URL, often with an API key.
 - **Restart-safe clients.** Each challenge carries the last voucher the server accepted; a client that lost its state verifies it (signed by the payer or by a key the payer delegated) and resumes, instead of refusing every payment.
-- **Atomic voucher verification.** `store.advance()` is atomic per channel (in-memory lock, Lua script on Redis). Without it a client could fire N parallel requests with the same voucher and pay for one.
+- **Atomic voucher verification.** `store.advance()` is atomic per channel (in-memory lock, Lua script on Redis). Without it a client could fire N parallel requests with the same voucher and pay for one. The price is checked in the same atomic step, so parallel vouchers 1 satoshi apart do not share a payment either.
 - **Only settleable vouchers are accepted.** The server refuses vouchers that expire in less than `minVoucherTimeLeft` (2h), channels that close (expiry or pending close request) in less than `minChannelTimeLeft` (2h), and session keys that expire or were revoked within the same window. The settler treats all these deadlines as urgent.
+- **Deposits are credited only if received.** The escrow compares its balance before and after every deposit: tokens that silently ignore a call (WETH9-style fallbacks) or take a fee on transfer are refused instead of being paid out with other users' funds.
+- **No payment for calls that are not executed.** On MCP, session, headers and message format are checked before the voucher is consumed.
+- **One price per resource.** Equivalent spellings of a path (`/api/search/`, `/API/search`) or of a resource URI have the same price.
 - **Challenge period.** A payer who closes the channel must wait 24 hours: enough time for the provider to settle the latest voucher. A `topUp` cancels a pending close.
 - **Revocations honour the same grace period.** Revoking or narrowing a session key takes effect after 24 hours.
-- **Pausing does not freeze funds.** `pause()` only blocks new deposits. Settlements and withdrawals are always possible: the contract owner cannot seize other people's money.
+- **Pausing does not freeze funds.** `pause()` only blocks new deposits. Settlements and withdrawals are always possible: the contract owner cannot seize other people's money, nor stop settlements with a fee recipient the token refuses.
 - **The cumulative counter never goes back.** `claimed` and `refunded` are never reset, and refunds consume the counter too: old vouchers stay useless after a close and reopen.
 - **Non-hijackable ERC-3009.** The authorization nonce is bound to the channel parameters (`computeAuthNonce`): whoever intercepts the signature in the mempool cannot use it to open a channel towards a different provider.
-- **ERC-1271.** Vouchers of ERC-4337 smart accounts are verified through `SignatureChecker`, both on-chain and server-side.
+- **ERC-1271 is opt-in.** The escrow can verify vouchers signed by ERC-4337 smart accounts, but the server refuses them unless `acceptErc1271Signatures` is set, because the account can revoke them at any time. Smart accounts pay with a session key instead (`createSessionKeyWallet`), which needs no opt-in.
 - **Two lines of defence on spending.** The client's `SpendingPolicy` avoids signing (it checks the real increment against the budget, and refuses challenges for another chain/escrow/token before any auto top-up); the session key cap in the contract avoids paying. The first can be bypassed by compromising the agent process, the second cannot.
 
 ### What is missing before mainnet
 
 - **Audit.** The contract is tested but has not been audited. Do not put real funds on it without an external review.
-- **ERC-1271 signatures are revocable.** A smart account can change its signature logic after signing; the contract checks the signature at settlement time. Providers serving smart accounts should settle more often.
+- **ERC-1271 signatures are revocable.** A smart account can change its signature logic after signing; the contract checks the signature at settlement time, so the payer can take the service and then withdraw the deposit. Enable `acceptErc1271Signatures` only for payers you trust, and settle often.
 - **Third-party caveats.** Macaroons implement first-party caveats only. Delegations to third-party services would need the third-party caveats of the original macaroon standard.
 - **`type: "tx"` fallback.** The proof type is defined in the schemas but not implemented: the protocol currently only accepts channel vouchers.
 - **Rate limiting.** The gatekeeper already defines the `rate_limited` code, but the logic must be added according to your traffic.

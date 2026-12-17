@@ -17,14 +17,14 @@ export class MemoryVoucherStore implements VoucherStore {
     return this.vouchers.get(channelId.toLowerCase());
   }
 
-  async advance(voucher: StoredVoucher, minCumulative: bigint): Promise<AdvanceResult> {
+  async advance(voucher: StoredVoucher, minCumulative: bigint, minIncrement = 1n): Promise<AdvanceResult> {
     return this.withLock(voucher.channelId, async () => {
       const key = voucher.channelId.toLowerCase();
       const current = this.vouchers.get(key);
       const incoming = BigInt(voucher.cumulativeAmount);
       const floor = current ? BigInt(current.cumulativeAmount) : 0n;
 
-      if (incoming < minCumulative || incoming <= floor) {
+      if (incoming < minCumulative || incoming <= floor || incoming < floor + minIncrement) {
         return { ok: false, current, reason: "not_monotonic" as const };
       }
       this.vouchers.set(key, voucher);

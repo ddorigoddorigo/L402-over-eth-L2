@@ -402,6 +402,64 @@ test("ERC-1271 smart account: the escrow accepts vouchers from an ERC-4337 accou
   assert.equal(await ctx.read("balanceOf", [provider.address], token), BTC(0.02));
 });
 
+/**
+ * Sets (or clears, with `zeroAddress`) the EIP-7702 delegation of an account. The
+ * tests delegate to `MockSmartAccount`: in the account's own storage `owner` is
+ * zero, so its `isValidSignature` rejects everything.
+ */
+async function delegate7702(ctx, account, target) {
+  const wallet = ctx.evm.wallets[ctx.evm.accounts.indexOf(account)];
+  const authorization = await wallet.signAuthorization({ contractAddress: target, executor: "self" });
+  await ctx.mine(
+    await wallet.sendTransaction({ to: ctx.outsider.address, authorizationList: [authorization], gas: 200_000n }),
+  );
+  return ctx.evm.publicClient.getCode({ address: account.address });
+}
+
+test("EIP-7702: a payer cannot void its vouchers by delegating its account", async () => {
+  const ctx = await setup();
+  const { payer, provider, outsider, token, escrow } = ctx;
+  const channelId = await openChannel(ctx, BTC(1));
+  const validUntil = (await ctx.now()) + 2n * DAY;
+  const sign = async (amount, nonce) => {
+    const v = { channelId, cumulativeAmount: BTC(amount), nonce, validUntil };
+    return [v, await ctx.signVoucher(payer, v)];
+  };
+  const [v1, s1] = await sign(0.2, 1n);
+  const [v2, s2] = await sign(0.5, 2n);
+  const [v3, s3] = await sign(0.9, 3n);
+  const forged = await ctx.signVoucher(outsider, v1);
+
+  // Service delivered: now the payer delegates to code that rejects every signature and closes.
+  const rejecting = await ctx.evm.deploy("MockSmartAccount", [outsider.address]);
+  assert.match(await delegate7702(ctx, payer, rejecting.address), /^0xef0100/);
+  await ctx.mine(await ctx.write(payer, "requestClose", [channelId]));
+
+  await expectRevert(() => ctx.write(provider, "settle", [v1, forged, zeroAddress]), "InvalidSignature");
+  await ctx.mine(await ctx.write(provider, "settle", [v1, s1, zeroAddress]));
+  await ctx.mine(await ctx.write(provider, "settleBatch", [[v2], [s2], [zeroAddress]]));
+  await ctx.mine(await ctx.write(provider, "settleAndClose", [v3, s3, zeroAddress]));
+
+  assert.equal(await ctx.read("balanceOf", [provider.address], token), BTC(0.9));
+  assert.equal(await ctx.read("balanceOf", [escrow.address], token), 0n);
+});
+
+test("EIP-7702: delegating a session key does not bypass the revocation delay", async () => {
+  const ctx = await setup();
+  const { payer, provider, sessionKey, outsider, token } = ctx;
+  const channelId = await openChannel(ctx, BTC(1));
+  const validUntil = (await ctx.now()) + 2n * DAY;
+  await ctx.mine(await ctx.write(payer, "authorizeSigner", [sessionKey.address, BTC(0.5), validUntil]));
+  const v = { channelId, cumulativeAmount: BTC(0.3), nonce: 1n, validUntil };
+  const s = await ctx.signVoucher(sessionKey, v);
+
+  const rejecting = await ctx.evm.deploy("MockSmartAccount", [outsider.address]);
+  assert.match(await delegate7702(ctx, sessionKey, rejecting.address), /^0xef0100/);
+
+  await ctx.mine(await ctx.write(provider, "settle", [v, s, sessionKey.address]));
+  assert.equal(await ctx.read("balanceOf", [provider.address], token), BTC(0.3));
+});
+
 test("settleBatch: a single L2 transaction settles many channels", async () => {
   const ctx = await setup();
   const { evm, owner, provider, token, escrow } = ctx;
@@ -506,6 +564,31 @@ test("protocol fee: withheld and sent to the treasury", async () => {
   assert.equal(await ctx.read("balanceOf", [ctx.provider.address], ctx.token), BTC(0.1) - BTC(0.1) / 100n);
 });
 
+test("protocol fee: a recipient the token refuses does not block settlements", async () => {
+  const ctx = await setup();
+  const { evm, owner, payer, provider, treasury, escrow } = ctx;
+  const token = await evm.deploy("MockFeeToken");
+  await ctx.mine(await ctx.write(owner, "setProtocolFee", [100, treasury.address])); // 1%
+  await ctx.mine(await ctx.write(owner, "mint", [payer.address, 10_000n], token));
+  await ctx.mine(await ctx.write(payer, "approve", [escrow.address, 10_000n], token));
+  await ctx.mine(await ctx.write(payer, "openChannel", [provider.address, token.address, 10_000n, 30n * DAY]));
+
+  const channelId = channelIdOf(payer.address, provider.address, token.address);
+  const settle = async (cumulativeAmount) => {
+    const voucher = { channelId, cumulativeAmount, nonce: cumulativeAmount, validUntil: (await ctx.now()) + DAY };
+    const signature = await ctx.signVoucher(payer, voucher);
+    await ctx.mine(await ctx.write(provider, "settle", [voucher, signature, zeroAddress]));
+  };
+  const balance = (account) => ctx.read("balanceOf", [account.address], token);
+
+  await settle(1_000n);
+  assert.deepEqual([await balance(provider), await balance(treasury)], [990n, 10n]);
+
+  await ctx.mine(await ctx.write(owner, "setBlocked", [treasury.address, true], token));
+  await settle(2_000n);
+  assert.deepEqual([await balance(provider), await balance(treasury)], [1_990n, 10n]); // nothing lost, nothing stuck
+});
+
 test("opening with ERC-3009 receiveWithAuthorization (third-party relayer)", async () => {
   const ctx = await setup();
   const { payer, provider, token, escrow, outsider } = ctx;
@@ -598,6 +681,58 @@ test("ERC-3009: the nonce is bound to the parameters, redirecting to another pro
         authNonce,
         "0x" + "00".repeat(65),
       ]), "InvalidSignature");
+});
+
+test("a token whose fallback swallows receiveWithAuthorization cannot credit a fake deposit", async () => {
+  const ctx = await setup();
+  const { evm, payer, provider, outsider, treasury, escrow } = ctx;
+  const weth = await evm.deploy("MockWETH9");
+  const amount = 10n ** 18n;
+
+  // An honest payer has real WETH in the escrow.
+  await ctx.mine(await evm.wallets[evm.accounts.indexOf(payer)].writeContract({
+    address: weth.address, abi: weth.abi, functionName: "deposit", args: [], value: amount,
+  }));
+  await ctx.mine(await ctx.write(payer, "approve", [escrow.address, amount], weth));
+  await ctx.mine(await ctx.write(payer, "openChannel", [provider.address, weth.address, amount, 30n * DAY]));
+
+  // The attacker owns no WETH: WETH9 accepts the unknown call and transfers nothing.
+  const validBefore = (await ctx.now()) + DAY;
+  const terms = [outsider.address, treasury.address, weth.address, amount, 30n * DAY];
+  const authNonce = await ctx.read("computeAuthNonce", [...terms, validBefore]);
+  await expectRevert(
+    () => ctx.write(treasury, "openChannelWithAuthorization", [...terms, 0n, validBefore, authNonce, "0x"]),
+    "DepositNotReceived",
+  );
+
+  const channelId = channelIdOf(outsider.address, treasury.address, weth.address);
+  assert.equal((await ctx.read("getChannel", [channelId])).deposited, 0n);
+  assert.equal(await ctx.read("balanceOf", [escrow.address], weth), amount);
+});
+
+test("deposits that arrive short (fee-on-transfer tokens) are refused", async () => {
+  const ctx = await setup();
+  const { evm, owner, payer, provider, escrow } = ctx;
+  const token = await evm.deploy("MockFeeToken");
+  await ctx.mine(await ctx.write(owner, "mint", [payer.address, 10_000n], token));
+  await ctx.mine(await ctx.write(payer, "approve", [escrow.address, 10_000n], token));
+  const open = () => ctx.write(payer, "openChannel", [provider.address, token.address, 1_000n, 30n * DAY]);
+
+  await ctx.mine(await open()); // no fee yet: accepted
+  await ctx.mine(await ctx.write(owner, "setFeeOn", [true], token));
+  await expectRevert(open, "DepositNotReceived");
+  const channelId = channelIdOf(payer.address, provider.address, token.address);
+  await expectRevert(() => ctx.write(payer, "topUp", [channelId, 1_000n, 0n]), "DepositNotReceived");
+  await expectRevert(
+    () =>
+      ctx.write(payer, "openChannelWithPermit", [
+        provider.address, token.address, 1_000n, 30n * DAY, 0n, 0n, 27, "0x" + "00".repeat(32), "0x" + "00".repeat(32),
+      ]),
+    "DepositNotReceived",
+  );
+
+  assert.equal((await ctx.read("getChannel", [channelId])).deposited, 1_000n);
+  assert.equal(await ctx.read("balanceOf", [escrow.address], token), 1_000n);
 });
 
 test("pause blocks new deposits but not settlements and withdrawals", async () => {

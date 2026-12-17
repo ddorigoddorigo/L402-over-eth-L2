@@ -1,4 +1,4 @@
-import type { Hex } from "viem";
+import type { Address, Hex } from "viem";
 import type { AdvanceResult, StoredVoucher, VoucherStore } from "./index.js";
 
 /**
@@ -29,13 +29,17 @@ function pad(value: bigint): string {
 }
 
 /**
- * Accepts a voucher atomically: reads the current one, applies the monotonicity
- * rule and writes only if the new voucher is strictly greater. Without this, two
+ * Accepts a voucher atomically: reads the current one and writes only if the new
+ * voucher exceeds it by at least the price of the call. Without this, two
  * concurrent requests could both read the same "latest voucher" and get two
  * calls through for the price of one.
  *
+ * The price has to be added here, to the voucher that is current when the script
+ * runs, and not only by the caller. `add` sums two padded amounts digit by digit,
+ * because Lua numbers cannot hold them.
+ *
  * KEYS: voucherKey, pendingSetKey
- * ARGV: payload, paddedIncoming, paddedMinCumulative, channelId
+ * ARGV: payload, paddedIncoming, paddedMinCumulative, channelId, paddedMinIncrement
  */
 const ADVANCE_SCRIPT = `
 local voucherKey = KEYS[1]
@@ -44,6 +48,17 @@ local payload = ARGV[1]
 local incoming = ARGV[2]
 local minCumulative = ARGV[3]
 local channelId = ARGV[4]
+local minIncrement = ARGV[5]
+
+local function add(a, b)
+  local digits, carry = {}, 0
+  for i = #a, 1, -1 do
+    local sum = string.byte(a, i) + string.byte(b, i) - 96 + carry
+    carry = sum >= 10 and 1 or 0
+    digits[i] = string.char(48 + sum - 10 * carry)
+  end
+  return table.concat(digits), carry
+end
 
 if incoming < minCumulative then
   return { 0, redis.call('GET', voucherKey) or '', 'not_monotonic' }
@@ -52,7 +67,8 @@ end
 local currentRaw = redis.call('GET', voucherKey)
 if currentRaw then
   local current = cjson.decode(currentRaw)
-  if incoming <= current.padded then
+  local required, overflow = add(current.padded, minIncrement)
+  if incoming <= current.padded or overflow == 1 or incoming < required then
     return { 0, currentRaw, 'not_monotonic' }
   end
 end
@@ -108,10 +124,21 @@ function unwrap(raw: string): StoredVoucher {
 }
 
 export class RedisVoucherStore implements VoucherStore {
+  private readonly prefix: string;
+
+  /**
+   * @param scope Escrow the vouchers are for. Always pass it: a channel id only depends on
+   *   payer, provider and token, so after deploying a new escrow (or on another chain) the
+   *   same id would find the vouchers of the old one, and the server would ask for amounts
+   *   on top of them. Without it, the keys are the ones used before scopes existed.
+   */
   constructor(
     private readonly redis: RedisLike,
-    private readonly prefix = "l402",
-  ) {}
+    prefix = "l402",
+    scope?: { chainId: number; escrow: Address },
+  ) {
+    this.prefix = scope ? `${prefix}:${scope.chainId}:${scope.escrow.toLowerCase()}` : prefix;
+  }
 
   private voucherKey(channelId: Hex): string {
     return `${this.prefix}:voucher:${channelId.toLowerCase()}`;
@@ -134,7 +161,7 @@ export class RedisVoucherStore implements VoucherStore {
     return raw ? unwrap(raw) : undefined;
   }
 
-  async advance(voucher: StoredVoucher, minCumulative: bigint): Promise<AdvanceResult> {
+  async advance(voucher: StoredVoucher, minCumulative: bigint, minIncrement = 1n): Promise<AdvanceResult> {
     const incoming = BigInt(voucher.cumulativeAmount);
     const envelope: Envelope = { ...voucher, padded: pad(incoming) };
 
@@ -147,6 +174,7 @@ export class RedisVoucherStore implements VoucherStore {
       pad(incoming),
       pad(minCumulative),
       voucher.channelId.toLowerCase(),
+      pad(minIncrement),
     )) as [number, string, string];
 
     const current = currentRaw ? unwrap(currentRaw) : undefined;

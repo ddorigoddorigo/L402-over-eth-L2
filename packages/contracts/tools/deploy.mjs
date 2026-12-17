@@ -5,8 +5,9 @@
  *   DEPLOYER_PRIVATE_KEY=0x... CHAIN=base-sepolia RPC_URL=https://... \
  *   ESCROW_OWNER=0x... node tools/deploy.mjs
  *
- * Variables left empty (or set to the `0x` placeholder of .env.example) fall back
- * to their defaults: owner = deployer, fee recipient = owner, fee = 0.
+ * They can also come from the `.env` file at the root of the repository; the ones already
+ * set in the environment win. Variables left empty (or set to the `0x` placeholder of
+ * .env.example) fall back to their defaults: owner = deployer, fee recipient = owner, fee = 0.
  */
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -16,6 +17,11 @@ import { privateKeyToAccount } from "viem/accounts";
 import * as chains from "viem/chains";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+try {
+  process.loadEnvFile(resolve(HERE, "../../../.env"));
+} catch {
+  // no .env file: rely on the real environment
+}
 const artifact = JSON.parse(readFileSync(resolve(HERE, "../artifacts/L402Escrow.json"), "utf8"));
 
 const CHAIN_ALIASES = {

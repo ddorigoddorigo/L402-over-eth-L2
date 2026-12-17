@@ -3,6 +3,7 @@ pragma solidity ^0.8.24;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
@@ -22,14 +23,22 @@ import {IERC3009} from "./interfaces/IERC3009.sol";
 /// @dev    Core invariants:
 ///         - `claimed` and `refunded` only ever grow and are never reset.
 ///         - `deposited >= claimed + refunded` at all times.
+///         - A deposit is credited only if the escrow's balance really grew by that amount:
+///           tokens that take a fee on transfer are not supported.
 ///         - The cumulative counter of a channel starts at `cumulativeFloor = claimed +
 ///           refunded`: a voucher is settleable only if its amount is above the floor, and
 ///           it pays out `cumulativeAmount - floor`. Because refunds raise the floor too,
-///           every voucher signed before a withdrawal becomes useless forever, even if the
-///           same channel is later reopened with fresh funds.
+///           every voucher that was settleable before a withdrawal becomes useless forever,
+///           even if the same channel is later reopened with fresh funds. The exception is a
+///           voucher signed for MORE than everything deposited until then: it never was
+///           settleable, and becomes so if later deposits cover it.
 ///         - Anything a payer can do to invalidate vouchers it already handed out (closing
 ///           the channel, revoking or tightening a session key) only takes effect after
-///           `CLOSE_CHALLENGE_PERIOD`, so the provider always has time to settle.
+///           `CLOSE_CHALLENGE_PERIOD`, so the provider always has time to settle. The one
+///           exception is ERC-1271: a smart account can change its mind about a signature
+///           at any time, so a provider must opt in to those vouchers off-chain.
+///         - A plain ECDSA voucher can never be un-signed: giving the signer code (EIP-7702)
+///           does not affect it, see `_isValidVoucherSignature`.
 contract L402Escrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
@@ -160,6 +169,8 @@ contract L402Escrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
     error FeeTooHigh();
     error LengthMismatch();
     error NothingToWithdraw();
+    /// @dev The escrow's balance did not grow by the deposited amount.
+    error DepositNotReceived();
 
     /* -------------------------------------------------------------------------- */
     /*                                 CONSTRUCTOR                                */
@@ -252,7 +263,7 @@ contract L402Escrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         returns (bytes32 channelId)
     {
         channelId = _openOrTopUp(msg.sender, provider, token, amount, duration);
-        IERC20(token).safeTransferFrom(msg.sender, address(this), amount);
+        _pullFromSender(IERC20(token), amount);
     }
 
     /// @notice Single-transaction opening for tokens that support EIP-2612 (`permit`).
@@ -271,7 +282,7 @@ contract L402Escrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         // not make the deposit fail: `transferFrom` checks the allowance anyway.
         try IERC2612(token).permit(msg.sender, address(this), permitValue, permitDeadline, v, r, s) {} catch {}
         channelId = _openOrTopUp(msg.sender, provider, token, amount, duration);
-        IERC20(token).safeTransferFrom(msg.sender, address(this), amount);
+        _pullFromSender(IERC20(token), amount);
     }
 
     /// @notice Gasless-friendly opening for tokens that support EIP-3009 (`receiveWithAuthorization`).
@@ -293,9 +304,11 @@ contract L402Escrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
             revert InvalidSignature();
         }
         channelId = _openOrTopUp(payer, provider, token, amount, duration);
+        uint256 balanceBefore = IERC20(token).balanceOf(address(this));
         IERC3009(token).receiveWithAuthorization(
             payer, address(this), amount, validAfter, validBefore, authNonce, authSignature
         );
+        _requireReceived(IERC20(token), balanceBefore, amount);
     }
 
     /// @notice Adds funds to an existing channel and optionally extends its expiry.
@@ -314,7 +327,7 @@ contract L402Escrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         }
         _cancelPendingClose(ch, channelId);
 
-        IERC20(ch.token).safeTransferFrom(msg.sender, address(this), amount);
+        _pullFromSender(IERC20(ch.token), amount);
         emit ChannelToppedUp(channelId, amount, ch.deposited, ch.expiry);
     }
 
@@ -341,6 +354,22 @@ contract L402Escrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         _cancelPendingClose(ch, channelId);
 
         emit ChannelOpened(channelId, payer, provider, token, amount, ch.expiry);
+    }
+
+    /// @dev `transferFrom` plus the balance check of `_requireReceived`.
+    function _pullFromSender(IERC20 token, uint256 amount) internal {
+        uint256 balanceBefore = token.balanceOf(address(this));
+        token.safeTransferFrom(msg.sender, address(this), amount);
+        _requireReceived(token, balanceBefore, amount);
+    }
+
+    /// @dev Every channel of a token shares the same balance, so a deposit credited without
+    ///      receiving it is paid out with other users' funds. A call that does not revert
+    ///      proves nothing: WETH9-style tokens route unknown selectors (such as
+    ///      `receiveWithAuthorization`) to a fallback that succeeds without transferring
+    ///      anything, and fee-on-transfer tokens deliver less than requested.
+    function _requireReceived(IERC20 token, uint256 balanceBefore, uint256 amount) internal view {
+        if (token.balanceOf(address(this)) < balanceBefore + amount) revert DepositNotReceived();
     }
 
     /// @dev A new deposit means the payer wants to keep using the channel.
@@ -483,6 +512,22 @@ contract L402Escrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         if (msg.sender != ch.provider) revert NotProvider();
     }
 
+    /// @dev ECDSA always comes first, whether or not `signer` has code.
+    ///      `SignatureChecker.isValidSignatureNow` skips ECDSA when the signer has code, and
+    ///      since EIP-7702 any EOA can get code at any time: a payer could sign vouchers,
+    ///      consume the service, delegate its account to a contract that rejects every
+    ///      signature and withdraw the deposit. ERC-1271 is only the fallback, for accounts
+    ///      that cannot produce an ECDSA signature of their own.
+    function _isValidVoucherSignature(address signer, bytes32 digest, bytes calldata signature)
+        internal
+        view
+        returns (bool)
+    {
+        (address recovered, ECDSA.RecoverError err,) = ECDSA.tryRecover(digest, signature);
+        if (err == ECDSA.RecoverError.NoError && recovered == signer) return true;
+        return SignatureChecker.isValidERC1271SignatureNow(signer, digest, signature);
+    }
+
     /// @return net Amount transferred to the provider (delta minus protocol fee).
     function _settle(Channel storage ch, Voucher calldata voucher, bytes calldata signature, address signer)
         internal
@@ -499,7 +544,7 @@ contract L402Escrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
             if (delegation.validUntil < block.timestamp) revert DelegationExpired();
             if (voucher.cumulativeAmount > delegation.maxCumulative) revert DelegationCapExceeded();
         }
-        if (!SignatureChecker.isValidSignatureNow(effectiveSigner, _hashVoucher(voucher), signature)) {
+        if (!_isValidVoucherSignature(effectiveSigner, _hashVoucher(voucher), signature)) {
             revert InvalidSignature();
         }
 
@@ -509,10 +554,12 @@ contract L402Escrow is EIP712, Ownable2Step, Pausable, ReentrancyGuard {
         ch.claimed += delta;
 
         uint256 fee = (delta * protocolFeeBps) / BPS_DENOMINATOR;
-        net = delta - fee;
-
         IERC20 token = IERC20(ch.token);
-        if (fee != 0) token.safeTransfer(feeRecipient, fee);
+        // A recipient the token refuses (e.g. on its blocklist) must not stop settlements:
+        // the owner could freeze them, and payers withdraw after the challenge period. The
+        // provider gets the fee instead.
+        if (fee != 0 && !token.trySafeTransfer(feeRecipient, fee)) fee = 0;
+        net = delta - fee;
         token.safeTransfer(ch.provider, net);
 
         emit VoucherSettled(voucher.channelId, ch.provider, voucher.cumulativeAmount, delta, fee, voucher.nonce);

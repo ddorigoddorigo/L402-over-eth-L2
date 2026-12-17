@@ -1,0 +1,3 @@
+# For checkouts served by Apache (e.g. under XAMPP's htdocs): without this, anyone who can
+# reach the web server could download .env, private keys included, and the .git history.
+RedirectMatch 404 "/\.(?!well-known(/|$))"
