@@ -25,7 +25,7 @@ Version 1. EVM profile of the L402 protocol for payments in ERC-20 tokens (typic
 channelId = keccak256(abi.encode(payer, provider, token))
 ```
 
-Deterministic and computable offline by both parties. A channel that is closed and reopened keeps the same `channelId`. Since neither `claimed` nor `refunded` is ever reset, and both count towards the cumulative floor, vouchers that were settleable before a withdrawal can never be settled against funds deposited afterwards. (One signed for more than everything deposited until then was not settleable, and becomes so if later deposits cover it.)
+Deterministic and computable offline by both parties. A channel that is closed and reopened keeps the same `channelId`. Since neither `claimed` nor `refunded` is ever reset, and both count towards the cumulative floor, vouchers that were settleable before a withdrawal can never be settled against funds deposited afterwards. (One signed for more than everything deposited until then was not settleable, and becomes so if later deposits cover it: that is why a client MUST NOT sign one, see §5.2.)
 
 ---
 
@@ -155,6 +155,8 @@ JSON serialized as base64url:
 `lastVoucher` lets a client that lost its local state (e.g. after a restart) re-synchronize. A client MUST NOT trust it blindly: it may adopt it as already-owed only if it targets its own channel, has not expired, carries a valid signature, and was signed by the payer or by a signer with an active delegation covering the amount — i.e. only if it is settleable on-chain anyway.
 
 A client MUST refuse a payment request whose `chainId`, `escrow` or `token` differ from the ones it signs for.
+
+`cumulativeAmount` and `validUntil` are proposals. A client MUST NOT sign a voucher whose `cumulativeAmount` exceeds the channel's `deposited`: the provider cannot settle it now, but could after a later deposit, even if the payer withdrew everything in between (§2). It SHOULD limit `validUntil` to 24 hours from now or less. The limit on `validUntil` does not replace the one on the amount: after the channel's natural `expiry` the payer can withdraw without waiting, and reopen while a voucher signed shortly before is still valid.
 
 ### 5.3 Credentials — `Authorization`
 
@@ -332,8 +334,8 @@ On the MCP transport the error travels as JSON-RPC with `code: -32402`, the same
 
 ### What is left to the implementation
 
-- **Store atomicity.** `advance()` must be atomic per channel, otherwise concurrent requests bypass payment. Rule 9 of §3.4 is part of the atomic step: it must hold against the voucher that is current when the new one is written, not only against the one read earlier.
-- **Resource equivalence.** Every spelling of a resource that reaches the same handler (case, trailing slash, percent-encoding, URI normalization) must have the same price. Implemented with an in-memory lock and a Lua script on Redis. `markSettled()` is atomic on Redis as well.
+- **Store atomicity.** `advance()` must be atomic per channel, otherwise concurrent requests bypass payment. Rule 9 of §3.4 is part of the atomic step: it must hold against the voucher that is current when the new one is written, not only against the one read earlier. Implemented with an in-memory lock and a Lua script on Redis. `markSettled()` is atomic on Redis as well.
+- **Resource equivalence.** Every spelling of a resource that reaches the same handler (case, trailing slash, percent-encoding, URI normalization) must have the same price.
 - **Freshness of the on-chain cache.** The gatekeeper caches channel state (default 15 s) to stay under 10 ms. Every payer action that hurts the provider is delayed by 24 hours, which dwarfs the TTL. A refusal based on a cached state older than 1 second must be confirmed by a fresh read, or a payer that has just deposited would be turned away.
 - **Settler availability.** The server only accepts vouchers with at least `minVoucherTimeLeft` / `minChannelTimeLeft` left; the settler must run more often than `expiryBuffer` to collect them in time.
 - **ERC-1271.** A smart account can change what `isValidSignature` accepts after signing, and so void its vouchers at any time. Servers must refuse these signatures by default (`acceptErc1271Signatures`, default `false`); a provider that opts in should trust the payer and settle often.

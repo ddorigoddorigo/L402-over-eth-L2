@@ -206,7 +206,7 @@ an old 700 voucher → rejected (700 ≤ 1000)
 a new 1200 voucher → pays 200
 ```
 
-Why the floor includes `refunded`: if it only counted `claimed`, a voucher signed before the withdrawal and never settled could be settled afterwards, **with the money of the new deposit**. With refunds included in the floor, a withdrawal "closes the books": every voucher that could be settled before it becomes worthless. (The exception is a voucher signed for more than everything deposited until then: it was not settleable, and becomes so if later deposits cover it. The client's counter takes it into account.) The client starts from the floor too: it reads it with `ChannelManager.syncCumulative` and signs from there upwards.
+Why the floor includes `refunded`: if it only counted `claimed`, a voucher signed before the withdrawal and never settled could be settled afterwards, **with the money of the new deposit**. With refunds included in the floor, a withdrawal "closes the books": every voucher that could be settled before it becomes worthless. (The exception is a voucher signed for more than everything deposited until then: it was not settleable, and becomes so if later deposits cover it. The client never signs one, see 7.3.) The client starts from the floor too: it reads it with `ChannelManager.syncCumulative` and signs from there upwards.
 
 ### 4.3 Opening and topping up
 
@@ -568,6 +568,10 @@ The **liability model**: the provider can always settle the highest voucher ever
 
 `syncCumulative(provider)` aligns the counter with the on-chain `cumulativeFloor`. `createL402Fetch` calls it when the server counts from an amount the client cannot explain (an old settlement, a refund).
 
+`getDeposited(provider)` is the total ever deposited in the channel, as far as the client knows. It is a lower bound that is always safe to use, because on-chain that total never goes down; `snapshot` refreshes it. `signNext` does not check it: code that calls it directly, without `createL402Fetch`, must not ask for a `target` above it.
+
+The `voucherTtl` option (default 86400 s) is the longest life of a signed voucher, whatever the server asks for. Raise it only for a server whose `minVoucherTimeLeft` is above 24 hours, which would otherwise refuse every voucher.
+
 `getSpent(provider)` is how much the vouchers signed here added to the debt. Budgets are compared with this number and not with `getCumulative`, which also rises when the client learns about older vouchers.
 
 `topUp(provider, amount)` tops up the channel, running an `approve` first if the allowance is not enough (as `open` does).
@@ -597,17 +601,23 @@ request ──► do I already have macaroon and price for this resource?
           read the challenge ──► policy checks
                │                  (price, provider, escrow, chain, same network as the wallet)
                ▼
-          "needs funds" error and autoTopUp enabled? → top up the channel
           error a signature cannot fix? → return the response, without signing
                ▼
           does the server count from higher up? → re-align the counter (lastVoucher, then chain)
                ▼
-          sign the amount the server asks for (per-call and budget checks on the real increment)
+          per-call and budget checks on the real increment
+               ▼
+          "needs funds" error, or deposits that do not cover the amount?
+               │                  → top up the channel, or refuse without signing
+               ▼
+          sign the amount the server asks for, for 24 hours at most
                ▼
           resend (up to 3 attempts) ──► 200: cache macaroon and price
 ```
 
-`autoTopUp: { amount, maxTimes }` deposits `amount` when the channel is short of funds, at most `maxTimes` times per session (default 1). After a top-up the server may not see the deposit yet (RPC node lagging, cached state). If it still answers "needs funds" while the channel, on-chain, covers the voucher, the client waits and sends **the same voucher** again (up to 5 times, about 15 seconds overall): no new signature and no second deposit.
+**Never above the deposits.** The client does not sign a voucher for more than the channel's total deposits. The provider could not settle it now, but could after a later deposit, even if the payer withdrew everything in between: it would be paid with money put back for something else. A voucher within the deposits has no such second life, because a withdrawal takes the floor up to the total deposited. The chain is read only when the deposits already known are not enough, so a normal call costs no RPC. If the RPC node does not answer the client signs anyway, and the 24-hour limit on the voucher's life is what remains.
+
+`autoTopUp: { amount, maxTimes }` deposits `amount` when the channel is short of funds, at most `maxTimes` times per session (default 1). If the top-ups left cannot cover the voucher, none is made. After a top-up the server may not see the deposit yet (RPC node lagging, cached state). If it still answers "needs funds" while the channel, on-chain, covers the voucher, the client waits and sends **the same voucher** again (up to 5 times, about 15 seconds overall): no new signature and no second deposit.
 
 The `SpendingPolicy`:
 
@@ -619,7 +629,7 @@ The `SpendingPolicy`:
 | `allowedEscrows` | Accept only these escrows |
 | `allowedChainIds` | Accept only these chains |
 
-The errors "a signature cannot fix" are `insufficient_deposit`, `channel_not_found`, `channel_closing` (when automatic top-up is disabled or exhausted) and `delegation_invalid`: signing anyway would raise the debt and eat the budget for a call the server would refuse again. Exceeding the per-call limit or the budget always produces a `PaymentRefused`.
+The errors "a signature cannot fix" are `insufficient_deposit`, `channel_not_found`, `channel_closing` (when automatic top-up is disabled or exhausted) and `delegation_invalid`: signing anyway would raise the debt and eat the budget for a call the server would refuse again. Exceeding the per-call limit, the budget or the deposits always produces a `PaymentRefused`.
 
 In addition, the client always refuses a challenge that asks for a different chain, escrow or token than the `ChannelManager`'s (the signed voucher would be unusable), and runs all these checks **before** any automatic top-up, so a malicious server cannot make the agent deposit funds towards a provider that is not allowed.
 
@@ -811,8 +821,8 @@ Prices are in base units. With cbBTC (8 decimals) and BTC at $100,000, 1 sat ≈
 
 | Command | What it covers |
 |---|---|
-| `npm run test:contracts` | 26 contract tests on a real in-process EVM (EDR): opening, settlement, monotonicity, deposit, signatures, session keys (cap, delayed revocation, no narrowing), off-chain signed delegations and nonce invalidation, ERC-1271, EIP-7702, batches, unilateral close, reopening after a withdrawal, fees, ERC-3009, deposits that never arrive, pause |
-| `npx vitest run` | 133 TypeScript tests, run on the sources (no build needed): macaroons and headers (including proof validation), consistency between the TypeScript ABI and the compiled contract, Gatekeeper with attack scenarios, stores, price list, HTTP and MCP middlewares, client (concurrency, budget, malicious servers, resuming after a restart), settler |
+| `npm run test:contracts` | 27 contract tests on a real in-process EVM (EDR): opening, settlement, monotonicity, deposit, signatures, session keys (cap, delayed revocation, no narrowing), off-chain signed delegations and nonce invalidation, ERC-1271, EIP-7702, batches, unilateral close, reopening after a withdrawal, fees, ERC-3009, deposits that never arrive, pause |
+| `npx vitest run` | 140 TypeScript tests, run on the sources (no build needed): macaroons and headers (including proof validation), consistency between the TypeScript ABI and the compiled contract, Gatekeeper with attack scenarios, stores, price list, HTTP and MCP middlewares, client (concurrency, budget, malicious servers, resuming after a restart), settler |
 | `REDIS_URL=redis://… npx vitest run` | In addition, 8 Redis store tests on a real Redis |
 | `forge test` | 20 Solidity tests, including a fuzz test (needs `forge-std`, see README) |
 | `npm run example:e2e` | Full integration: contracts, MCP server, agent with a session key, payments, agent restart, settler |
@@ -846,7 +856,7 @@ Prices are in base units. With cbBTC (8 decimals) and BTC at $100,000, 1 sat ≈
 - **Rate limiting** must be added according to your traffic (the `rate_limited` code already exists).
 - **Idle MCP sessions** stay in memory until the client closes them.
 - **A call to a tool that does not exist is charged** at the default price: the server does not know which tools are registered. With `default: 0n` and the paid tools listed one by one it costs nothing.
-- **A voucher signed above the deposit** and refused by the server stays in the provider's hands: it becomes settleable if later deposits cover it, even after a withdrawal. It never exceeds what the payer signed.
+- **A voucher signed above the deposits** becomes settleable if later deposits cover it, even after a withdrawal, as long as it has not expired. The client of this repository never signs one, unless the RPC node is down (and then for 24 hours at most). The contract cannot tell such a voucher from a normal one, so clients written by others must follow the same rule.
 
 ---
 
@@ -983,6 +993,16 @@ X1 was reported privately by an external researcher; X2 and X3 came up while ver
 | V19 | The resource name was copied in full into the challenge header, twice | Long paths or URIs could not be paid: the client refused the headers | Description cut to 200 characters |
 | V20 | `deploy.mjs` offered Arbitrum Sepolia and Optimism Sepolia, unknown to the other packages, and did not read `.env` | Escrow deployed, then "Unsupported chain" | Chains added; `.env` loaded |
 | V21 | Challenges sharing `WWW-Authenticate` with other schemes were not recognized; in a batch the error had the id of the first message | No payment behind some proxies; errors attributed to the wrong call | Header searched for the L402 challenge; id of the paid call |
+
+### Sixth round
+
+Z1 and Z2 were reported by `it44` on the Ethereum Magicians forum.
+
+| # | Problem | Effect | Fix |
+|---|---|---|---|
+| Z1 | The client signed the cumulative amount the server proposed even above the channel's deposits | The voucher could not be settled, but survived a withdrawal: if the payer reopened the channel, the provider took money from the new deposit | Never above the deposits: top up first, or refuse |
+| Z2 | The client signed whatever expiry the server proposed | Vouchers valid for years, at the server's choice | `voucherTtl` of `ChannelManager` is a maximum (24 hours). On its own it would not fix Z1: at its natural expiry a channel is withdrawn at once, with a day-old voucher still valid |
+| Z3 | The automatic top-up came before the budget checks on the real increment | Deposit made for a payment that was then refused | Checks first; no top-up if those left are not enough |
 
 ---
 

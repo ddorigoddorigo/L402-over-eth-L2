@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomBytes } from "node:crypto";
-import type { Address, Hex, PublicClient } from "viem";
-import { privateKeyToAccount } from "viem/accounts";
+import { toFunctionSelector, zeroAddress, type Address, type Hex, type PublicClient } from "viem";
+import { privateKeyToAccount, type HDAccount } from "viem/accounts";
 import {
   buildChallengeHeader,
   computeChannelId,
@@ -10,11 +10,14 @@ import {
   proofFromSignedVoucher,
   voucherTypedData,
   type PaymentRequest,
+  type Voucher,
 } from "@l402-el2/core";
+
+import { startEvm } from "../../contracts/tools/evm.mjs";
 
 import { ChannelManager, type ChannelSnapshot } from "./channel.js";
 import { createL402Fetch, PaymentRefused } from "./fetch.js";
-import type { L402Wallet } from "./wallet.js";
+import { createEoaWallet, type L402Wallet } from "./wallet.js";
 
 const PAYER = "0x1111111111111111111111111111111111111111" as Address;
 const PROVIDER = "0x2222222222222222222222222222222222222222" as Address;
@@ -285,6 +288,194 @@ describe("recovery and unpayable challenges", () => {
       });
       await expect(l402Fetch("http://server.test/tool")).rejects.toThrow(/asks for 20100 more than already signed/);
       expect(channels.getSpent(PROVIDER)).toBe(0n);
+    });
+  });
+
+  describe("vouchers the payer could regret", () => {
+    const HOUR = 3_600;
+    const now = () => Math.floor(Date.now() / 1000);
+
+    /** Channels with a real deposit counter, recording every voucher signed. */
+    function funded(deposited: bigint, options: { voucherTtl?: number } = {}) {
+      const signed: Voucher[] = [];
+      const chain = { deposited };
+      const channels = new ChannelManager({
+        wallet: {
+          address: owner.address,
+          signerAddress: owner.address,
+          signVoucher: async (chainId, escrow, voucher) => {
+            signed.push(voucher);
+            return owner.signTypedData(voucherTypedData(chainId, escrow, voucher));
+          },
+          sendCalls: async () => "0x",
+        },
+        publicClient: {
+          readContract: async () => ({ deposited: chain.deposited, claimed: 0n, refunded: 0n, exists: true }),
+        } as unknown as PublicClient,
+        chainId: CHAIN_ID,
+        escrow: ESCROW,
+        token: TOKEN,
+        ...options,
+      });
+      const open = vi.spyOn(channels, "open").mockImplementation(async (_provider, amount) => {
+        chain.deposited += amount;
+        return "0x";
+      });
+      return { channels, signed, open };
+    }
+    const generous = { maxPricePerCall: 1_000_000n, totalBudget: 1_000_000n };
+
+    it("caps their life, whatever the server asks for", async () => {
+      const validity = async (options: { voucherTtl?: number }) => {
+        const { channels, signed } = funded(1_000n, options);
+        const fetch = vi
+          .fn<typeof globalThis.fetch>()
+          .mockResolvedValueOnce(challengeResponse({ validUntil: now() + 400 * 24 * HOUR }))
+          .mockImplementation(async () => new Response("ok"));
+        const l402Fetch = createL402Fetch({ channels, policy: generous, fetch });
+        await l402Fetch("http://server.test/tool");
+        await l402Fetch("http://server.test/tool"); // optimistic: uses the remembered lifetime
+        return signed.map((voucher) => Math.round((Number(voucher.validUntil) - now()) / HOUR));
+      };
+      expect(await validity({})).toEqual([24, 24]);
+      expect(await validity({ voucherTtl: 72 * HOUR })).toEqual([72, 72]);
+    });
+
+    it("never signs above the deposits", async () => {
+      const { channels, signed } = funded(1_000n);
+      const l402Fetch = createL402Fetch({
+        channels,
+        policy: generous,
+        fetch: async () => challengeResponse({ cumulativeAmount: "1001" }),
+      });
+      await expect(l402Fetch("http://server.test/tool")).rejects.toThrow(/needs 1001, 1000 were deposited/);
+      expect(signed).toEqual([]);
+    });
+
+    it("tops up before signing, not after", async () => {
+      const { channels, signed, open } = funded(1_000n);
+      const server = countingServer({ floor: 950n });
+      channels.setCumulative(PROVIDER, 950n);
+      open.mockImplementationOnce(async (_provider, amount) => {
+        expect(signed).toEqual([]);
+        return open.getMockImplementation()!(_provider, amount);
+      });
+      const l402Fetch = createL402Fetch({ channels, policy: generous, autoTopUp: { amount: 500n }, fetch: server.fetch });
+      expect((await l402Fetch("http://server.test/tool")).status).toBe(200);
+      expect(signed.map((voucher) => voucher.cumulativeAmount)).toEqual([1_050n]);
+      expect(open).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not deposit for an amount the policy refuses", async () => {
+      const { channels, open } = funded(1_000n);
+      const l402Fetch = createL402Fetch({
+        channels,
+        policy: { maxPricePerCall: 500n, totalBudget: 10_000n },
+        autoTopUp: { amount: 1_000_000n },
+        fetch: async () => challengeResponse({ cumulativeAmount: "90000" }, "insufficient_deposit"),
+      });
+      await expect(l402Fetch("http://server.test/tool")).rejects.toThrow(/per-call maximum/);
+      expect(open).not.toHaveBeenCalled();
+    });
+
+    it("tops up as many times as needed, or not at all", async () => {
+      const ask = async (maxTimes: number) => {
+        const { channels, signed, open } = funded(0n);
+        const l402Fetch = createL402Fetch({
+          channels,
+          policy: generous,
+          autoTopUp: { amount: 100n, maxTimes },
+          fetch: async (_input, init) =>
+            (init!.headers as Headers).has("authorization")
+              ? new Response("ok")
+              : challengeResponse({ cumulativeAmount: "250" }),
+        });
+        const outcome = await l402Fetch("http://server.test/tool").then((r) => r.status, () => "refused");
+        return [outcome, open.mock.calls.length, signed.length];
+      };
+      expect(await ask(3)).toEqual([200, 3, 1]);
+      expect(await ask(2)).toEqual(["refused", 0, 0]);
+    });
+
+    it("stays within the deposits with parallel optimistic payments", async () => {
+      const { channels, signed } = funded(450n);
+      const l402Fetch = createL402Fetch({ channels, policy: generous, fetch: countingServer({}).fetch });
+      await l402Fetch("http://server.test/tool");
+      const results = await Promise.allSettled(Array.from({ length: 8 }, () => l402Fetch("http://server.test/tool")));
+      expect(results.some((result) => result.status === "rejected")).toBe(true);
+      expect(signed.every((voucher) => voucher.cumulativeAmount <= 450n)).toBe(true);
+      expect(channels.getCumulative(PROVIDER)).toBe(400n);
+    });
+
+    it("a withdrawal voids everything the client signed, even at the channel's natural expiry", async () => {
+      const evm = await startEvm();
+      const [deployer, provider, payer] = evm.accounts as [HDAccount, HDAccount, HDAccount];
+      const publicClient = evm.publicClient as PublicClient;
+      const token = await evm.deploy("MockBTC");
+      const escrow = await evm.deploy("L402Escrow", [deployer.address, deployer.address, 0]);
+      const send = async (index: number, contract: { address: Address; abi: unknown }, functionName: string, args: unknown[]) => {
+        const hash = await evm.wallets[index]!.writeContract({
+          address: contract.address,
+          abi: contract.abi as never,
+          functionName,
+          args: args as never,
+          account: evm.accounts[index]!,
+          chain: evm.chain,
+        });
+        await publicClient.waitForTransactionReceipt({ hash });
+      };
+      await send(0, token, "mint", [payer.address, 1_000_000n]);
+
+      const signed: { voucher: Voucher; signature: Hex }[] = [];
+      const wallet = createEoaWallet({ account: payer, walletClient: evm.wallets[2]!, publicClient });
+      const channels = new ChannelManager({
+        wallet: {
+          ...wallet,
+          signVoucher: async (chainId, escrowAddress, voucher) => {
+            const signature = await wallet.signVoucher(chainId, escrowAddress, voucher);
+            signed.push({ voucher, signature });
+            return signature;
+          },
+        },
+        publicClient,
+        chainId: evm.chain.id,
+        escrow: escrow.address,
+        token: token.address,
+      });
+      await channels.open(provider.address, 1_000n, 3n * 3_600n);
+      await evm.increaseTime(2 * HOUR); // one hour left: a voucher can easily outlive the channel
+
+      // A server that asks for as much as it can get, valid for as long as possible.
+      let cumulativeAmount = "1000";
+      const l402Fetch = createL402Fetch({
+        channels,
+        policy: generous,
+        fetch: async (_input, init) =>
+          (init!.headers as Headers).has("authorization")
+            ? new Response("ok")
+            : challengeResponse({
+                provider: provider.address,
+                escrow: escrow.address,
+                token: token.address,
+                chainId: evm.chain.id,
+                cumulativeAmount,
+                validUntil: now() + 400 * 24 * HOUR,
+              }),
+      });
+      await l402Fetch("http://server.test/a");
+      cumulativeAmount = "4000";
+      await expect(l402Fetch("http://server.test/b")).rejects.toThrow(/Insufficient deposit/);
+      expect(signed.map(({ voucher }) => voucher.cumulativeAmount)).toEqual([1_000n]);
+
+      await evm.increaseTime(HOUR + 1);
+      await channels.withdraw(provider.address);
+      await channels.open(provider.address, 5_000n);
+      const { voucher, signature } = signed[0]!;
+      const chainTime = (await publicClient.getBlock()).timestamp;
+      expect(voucher.validUntil).toBeGreaterThan(chainTime); // not simply expired
+      await expect(send(1, escrow, "settle", [voucher, signature, zeroAddress])).rejects.toThrow(
+        toFunctionSelector("VoucherNotMonotonic()"),
+      );
     });
   });
 

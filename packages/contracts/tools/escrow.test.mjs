@@ -536,6 +536,26 @@ test("after a withdrawal, vouchers from the previous life of the channel are voi
   assert.equal(await ctx.read("available", [channelId]), BTC(0.8));
 });
 
+test("a voucher above the deposits outlives a withdrawal: clients must never sign one", async () => {
+  const ctx = await setup();
+  const channelId = await openChannel(ctx, BTC(1), 2n * 3600n);
+  const validUntil = (await ctx.now()) + 30n * DAY;
+  const sign = async (cumulativeAmount) => {
+    const voucher = { channelId, cumulativeAmount, nonce: 1n, validUntil };
+    return [voucher, await ctx.signVoucher(ctx.payer, voucher), zeroAddress];
+  };
+  const within = await sign(BTC(1));
+  const above = await sign(BTC(3));
+  await expectRevert(() => ctx.write(ctx.provider, "settle", above), "InsufficientChannelBalance");
+
+  await ctx.evm.increaseTime(2n * 3600n + 1n);
+  await ctx.mine(await ctx.write(ctx.payer, "withdraw", [channelId]));
+  await openChannel(ctx, BTC(5));
+  await expectRevert(() => ctx.write(ctx.provider, "settle", within), "VoucherNotMonotonic");
+  await ctx.mine(await ctx.write(ctx.provider, "settle", above));
+  assert.equal(await ctx.read("balanceOf", [ctx.provider.address], ctx.token), BTC(2));
+});
+
 test("settleAndClose: settlement + immediate refund in one transaction", async () => {
   const ctx = await setup();
   const channelId = await openChannel(ctx, BTC(1), 90n * DAY);

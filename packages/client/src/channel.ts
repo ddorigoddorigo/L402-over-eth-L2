@@ -25,7 +25,10 @@ export interface ChannelManagerOptions {
   token: Address;
   /** Default channel lifetime in seconds. Default 30 days. */
   defaultDuration?: bigint;
-  /** Lifetime of signed vouchers when the server does not suggest one (seconds). Default 86400. */
+  /**
+   * Longest lifetime of a signed voucher (seconds), whatever the server asks for. Default
+   * 86400: raise it only for servers that settle less often than once a day.
+   */
   voucherTtl?: number;
 }
 
@@ -82,6 +85,8 @@ export class ChannelManager {
   /** How much of it was added by vouchers signed here, per provider. */
   private readonly spent = new Map<string, bigint>();
   private readonly nonces = new Map<string, bigint>();
+  /** Highest `deposited` known, per provider. On-chain it never decreases: an old value is a valid lower bound. */
+  private readonly deposited = new Map<string, bigint>();
 
   constructor(options: ChannelManagerOptions) {
     this.options = {
@@ -107,6 +112,10 @@ export class ChannelManager {
     return this.options.token;
   }
 
+  get voucherTtl(): number {
+    return this.options.voucherTtl;
+  }
+
   channelId(provider: Address): Hex {
     return computeChannelId(this.options.wallet.address, provider, this.options.token);
   }
@@ -120,6 +129,7 @@ export class ChannelManager {
       functionName: "getChannel",
       args: [channelId],
     })) as Omit<ChannelSnapshot, "channelId" | "available" | "cumulativeFloor">;
+    this.raiseDeposited(provider, channel.deposited);
     return {
       channelId,
       deposited: channel.deposited,
@@ -148,7 +158,7 @@ export class ChannelManager {
       }),
     });
 
-    const hash = await this.options.wallet.sendCalls(calls);
+    const hash = await this.sendDeposit(provider, amount, calls);
     await this.syncCumulative(provider);
     return hash;
   }
@@ -165,7 +175,19 @@ export class ChannelManager {
         args: [this.channelId(provider), amount, expiry],
       }),
     });
-    return this.options.wallet.sendCalls(calls);
+    return this.sendDeposit(provider, amount, calls);
+  }
+
+  /** Sends a deposit and, once confirmed, counts it even if the RPC node does not show it yet. */
+  private async sendDeposit(provider: Address, amount: bigint, calls: { to: Address; data: Hex }[]): Promise<Hex> {
+    const before = this.getDeposited(provider);
+    const hash = await this.options.wallet.sendCalls(calls);
+    this.raiseDeposited(provider, before + amount);
+    return hash;
+  }
+
+  private raiseDeposited(provider: Address, value: bigint): void {
+    if (value > this.getDeposited(provider)) this.deposited.set(provider.toLowerCase(), value);
   }
 
   /** `approve` call to prepend when the escrow's allowance does not cover `amount`. */
@@ -214,6 +236,18 @@ export class ChannelManager {
   /** Highest cumulative amount signed (or known to be consumed) for this provider. */
   getCumulative(provider: Address): bigint {
     return this.cumulative.get(provider.toLowerCase()) ?? 0n;
+  }
+
+  /**
+   * Total ever deposited in the channel, as far as this manager knows (a lower bound; read
+   * `snapshot` to refresh it).
+   *
+   * Never sign a voucher above it. Such a voucher cannot be settled now, but it can after a
+   * later deposit, even if the payer withdrew everything in between. A voucher within the
+   * deposits, instead, is void for good after a withdrawal.
+   */
+  getDeposited(provider: Address): bigint {
+    return this.deposited.get(provider.toLowerCase()) ?? 0n;
   }
 
   /**
@@ -292,6 +326,7 @@ export class ChannelManager {
 
   /**
    * Signs the next voucher for `target`, the cumulative amount requested by the server.
+   * The caller checks that the deposits cover it (see `getDeposited`).
    *
    * The client does not trust the target blindly: if it would raise the
    * liability by more than `maxIncrement`, it is an over-billing attempt and is

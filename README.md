@@ -51,8 +51,8 @@ You will see the contracts deployed on an in-process EVM, a paid MCP server star
 ## Tests
 
 ```bash
-npm run test:contracts   # 26 escrow tests on a real EVM (in-process EDR)
-npx vitest run           # 133 tests: core, gatekeeper (incl. attack scenarios), prices, stores, MCP, client, settler
+npm run test:contracts   # 27 escrow tests on a real EVM (in-process EDR)
+npx vitest run           # 140 tests: core, gatekeeper (incl. attack scenarios), prices, stores, MCP, client, settler
 npm run example:e2e      # full integration
 ```
 
@@ -248,6 +248,7 @@ await client.callTool({ name: "search_web", arguments: { query: "…" } });
 - **The cumulative counter never goes back.** `claimed` and `refunded` are never reset, and refunds consume the counter too: old vouchers stay useless after a close and reopen.
 - **Non-hijackable ERC-3009.** The authorization nonce is bound to the channel parameters (`computeAuthNonce`): whoever intercepts the signature in the mempool cannot use it to open a channel towards a different provider.
 - **ERC-1271 is opt-in.** The escrow can verify vouchers signed by ERC-4337 smart accounts, but the server refuses them unless `acceptErc1271Signatures` is set, because the account can revoke them at any time. Smart accounts pay with a session key instead (`createSessionKeyWallet`), which needs no opt-in.
+- **A withdrawal voids every voucher the client signed.** Refunds consume the counter up to the total ever deposited, so only a voucher signed above that total could outlive a withdrawal and be settled after a reopen. The client never signs one: it tops up first, or refuses. It also signs for 24 hours at most (`voucherTtl` of `ChannelManager`), whatever expiry the server asks for.
 - **Two lines of defence on spending.** The client's `SpendingPolicy` avoids signing (it checks the real increment against the budget, and refuses challenges for another chain/escrow/token before any auto top-up); the session key cap in the contract avoids paying. The first can be bypassed by compromising the agent process, the second cannot.
 
 ### What is missing before mainnet

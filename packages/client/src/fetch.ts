@@ -1,4 +1,4 @@
-import { getAddress, type Address } from "viem";
+import { getAddress, maxUint256, type Address } from "viem";
 import {
   buildAuthorizationHeader,
   encodeMacaroon,
@@ -64,7 +64,7 @@ interface CachedCredential {
   escrow: Address;
   chainId: number;
   token: Address;
-  /** Voucher lifetime the server asked for (seconds). */
+  /** Voucher lifetime the server asked for (seconds). `ChannelManager.voucherTtl` caps it. */
   voucherTtl: number;
   /** When to stop using this macaroon (unix seconds, with a safety margin). */
   expiresAt: number;
@@ -212,12 +212,31 @@ export function createL402Fetch(options: L402FetchOptions): typeof globalThis.fe
     }
   }
 
-  async function authorizationFor(
-    terms: PaymentTerms,
-    macaroon: Macaroon,
-    url: string,
-    call: CallSpending,
-  ): Promise<string> {
+  /** Throws if `increment` more does not fit in the limits of the call or of the session. */
+  function assertAffordable(terms: PaymentTerms, increment: bigint, call: CallSpending): void {
+    if (call.signed + increment > policy.maxPricePerCall) {
+      throw new PaymentRefused(
+        `The server asks for ${increment} more than already signed, above the per-call maximum (${policy.maxPricePerCall}` +
+          `${call.signed > 0n ? `, of which ${call.signed} already used by this call` : ""})`,
+        terms.source,
+      );
+    }
+    const spent = spentSoFar();
+    if (spent + increment > policy.totalBudget) {
+      throw new PaymentRefused(
+        `Budget exhausted: spent ${spent}, requested ${increment}, budget ${policy.totalBudget}`,
+        terms.source,
+      );
+    }
+  }
+
+  /** Cumulative amount to sign: the server proposes it; if it did not, we compute it. */
+  function targetOf(terms: PaymentTerms): bigint {
+    return terms.cumulativeAmount ?? channels.getCumulative(terms.provider) + terms.price;
+  }
+
+  /** Checks who is asking and how much, after bringing the local counter up to date. Signs nothing. */
+  async function review(terms: PaymentTerms, call: CallSpending): Promise<void> {
     rememberBaseline(terms.provider);
     assertAllowed(terms);
 
@@ -229,27 +248,48 @@ export function createL402Fetch(options: L402FetchOptions): typeof globalThis.fe
     if (terms.lastVoucher) await channels.adoptServerState(terms.provider, terms.lastVoucher);
     if (isBehind()) await channels.syncCumulative(terms.provider).catch(() => undefined);
 
-    // The server proposes the cumulative amount; if it did not, we compute it.
-    const target = terms.cumulativeAmount ?? channels.getCumulative(terms.provider) + terms.price;
+    const increment = targetOf(terms) - channels.getCumulative(terms.provider);
+    assertAffordable(terms, increment > 0n ? increment : 0n, call);
+  }
 
+  /**
+   * Total deposited in the channel: never sign above it (see `ChannelManager.getDeposited`).
+   * The chain is read only when the deposits already known do not cover the voucher. If it
+   * cannot be read there is no limit: the voucher's short life (`voucherTtl`) has to do.
+   *
+   * Compare the result with `targetOf` right before signing, without awaiting anything in
+   * between: parallel calls move the target.
+   */
+  async function depositsFor(terms: PaymentTerms): Promise<bigint> {
+    if (targetOf(terms) > channels.getDeposited(terms.provider)) {
+      try {
+        const { deposited } = await channels.snapshot(terms.provider);
+        if (deposited > channels.getDeposited(terms.provider)) return deposited;
+      } catch {
+        return maxUint256;
+      }
+    }
+    return channels.getDeposited(terms.provider);
+  }
+
+  /** Whether the automatic top-ups left can add at least `missing` (> 0) to the channel. */
+  function canTopUp(missing: bigint): boolean {
+    const { amount, maxTimes = 1 } = options.autoTopUp ?? { amount: 0n };
+    return amount > 0n && Number((missing + amount - 1n) / amount) <= maxTimes - topUps;
+  }
+
+  /** Signs the voucher. Call it after `review`, and only if the deposits cover `targetOf(terms)`. */
+  async function authorizationFor(
+    terms: PaymentTerms,
+    macaroon: Macaroon,
+    url: string,
+    call: CallSpending,
+  ): Promise<string> {
+    const target = targetOf(terms);
+    const latest = BigInt(nowSeconds() + channels.voucherTtl);
     const signed = await channels.signNext(terms.provider, target, {
-      validUntil: terms.validUntil,
-      approve: (increment) => {
-        if (call.signed + increment > policy.maxPricePerCall) {
-          throw new PaymentRefused(
-            `The server asks for ${increment} more than already signed, above the per-call maximum (${policy.maxPricePerCall}` +
-              `${call.signed > 0n ? `, of which ${call.signed} already used by this call` : ""})`,
-            terms.source,
-          );
-        }
-        const spent = spentSoFar();
-        if (spent + increment > policy.totalBudget) {
-          throw new PaymentRefused(
-            `Budget exhausted: spent ${spent}, requested ${increment}, budget ${policy.totalBudget}`,
-            terms.source,
-          );
-        }
-      },
+      validUntil: terms.validUntil < latest ? terms.validUntil : latest,
+      approve: (increment) => assertAffordable(terms, increment, call),
     });
 
     call.signed += signed.increment;
@@ -299,21 +339,21 @@ export function createL402Fetch(options: L402FetchOptions): typeof globalThis.fe
     // Optimistic payment: if price and macaroon are already known, skip the 402.
     const cached = credentials.get(key);
     if (cached && cached.expiresAt > nowSeconds() && !headers.has("authorization")) {
+      const terms: PaymentTerms = {
+        provider: cached.provider,
+        escrow: cached.escrow,
+        chainId: cached.chainId,
+        token: cached.token,
+        price: cached.price,
+        validUntil: BigInt(nowSeconds() + cached.voucherTtl),
+      };
       try {
-        const authorization = await authorizationFor(
-          {
-            provider: cached.provider,
-            escrow: cached.escrow,
-            chainId: cached.chainId,
-            token: cached.token,
-            price: cached.price,
-            validUntil: BigInt(nowSeconds() + cached.voucherTtl),
-          },
-          cached.macaroon,
-          url,
-          call,
-        );
-        headers.set("authorization", authorization);
+        await review(terms, call);
+        const deposits = await depositsFor(terms);
+        // Otherwise ask without paying: the challenge leads to the top-up below.
+        if (targetOf(terms) <= deposits) {
+          headers.set("authorization", await authorizationFor(terms, cached.macaroon, url, call));
+        }
       } catch (error) {
         if (error instanceof PaymentRefused) throw error;
         credentials.delete(key);
@@ -342,17 +382,29 @@ export function createL402Fetch(options: L402FetchOptions): typeof globalThis.fe
       const { paymentRequest, macaroon } = parsed;
       const terms = termsFrom(paymentRequest);
 
-      // Insufficient deposit: possibly top up the channel and retry.
       const errorCode = (await readErrorCode(response)) ?? "";
-      const canTopUp = options.autoTopUp !== undefined && topUps < (options.autoTopUp.maxTimes ?? 1);
+      if (UNPAYABLE.has(errorCode) && !(NEEDS_FUNDING.has(errorCode) && canTopUp(1n))) {
+        return response; // a new signature would not help: let the caller see the error
+      }
+      await review(terms, call); // before any deposit, too
+
+      // Top up the channel if the server says it must, or if the deposits do not cover the voucher.
       let toppedUp = false;
-      if (NEEDS_FUNDING.has(errorCode) && canTopUp) {
-        assertAllowed(terms);
+      let deposits = await depositsFor(terms);
+      while (targetOf(terms) > deposits || (NEEDS_FUNDING.has(errorCode) && !toppedUp)) {
+        // All or nothing: a top-up that still leaves the voucher uncovered would only lock funds.
+        const missing = targetOf(terms) - deposits;
+        if (!canTopUp(missing > 0n ? missing : 1n)) {
+          throw new PaymentRefused(
+            `Insufficient deposit: the voucher needs ${targetOf(terms)}, ${deposits} were deposited in total. ` +
+              "Top up the channel first",
+            terms.source,
+          );
+        }
         topUps++;
         await channels.open(terms.provider, options.autoTopUp!.amount);
         toppedUp = true;
-      } else if (UNPAYABLE.has(errorCode)) {
-        return response; // a new signature would not help: let the caller see the error
+        deposits = await depositsFor(terms);
       }
 
       headers.set("authorization", await authorizationFor(terms, macaroon, url, call));
